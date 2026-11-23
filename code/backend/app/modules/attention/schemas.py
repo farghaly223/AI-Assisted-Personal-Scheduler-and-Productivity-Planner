@@ -15,7 +15,6 @@ TaskPriority = Literal["LOW", "MEDIUM", "HIGH", "URGENT"]
 DetectedPattern = Literal["PROLONGED_FOCUS", "ATTENTION_DROP", "HIGH_DISTRACTION", "NORMAL"]
 
 
-# --- 1. Focus Session Contracts ---
 
 class FocusSessionStart(Contract):
     planned_duration_minutes: int = Field(gt=0, le=480)
@@ -41,7 +40,6 @@ class FocusSessionRead(Contract):
     created_at: datetime
 
 
-# --- 2. Distraction & Pattern Detection Contracts ---
 
 class DistractionCreate(Contract):
     focus_session_id: UUID
@@ -70,7 +68,6 @@ class DistractionRead(Contract):
     status: str
 
 
-# --- 3. Recommendations Contracts ---
 
 class FocusRecommendation(Contract):
     recommended_focus_minutes: int = Field(ge=10, le=120)
@@ -82,7 +79,6 @@ class FocusRecommendation(Contract):
     updated_at: datetime
 
 
-# --- 4. Attention Calculation Request, Core Output & History Contracts ---
 
 class AttentionCalculateRequest(Contract):
     target_date: date

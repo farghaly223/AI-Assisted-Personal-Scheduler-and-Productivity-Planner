@@ -30,8 +30,7 @@ from app.modules.user.services.profiles import ensure_profile
 
 CALCULATION_VERSION = "attention_engine_v1.1"
 
-# Documented & configurable thresholds for pattern detection and recommendations
-ATTENTION_RULES: dict[str, int | float] = {
+ ATTENTION_RULES: dict[str, int | float] = {
     "high_score_threshold": 70,
     "medium_score_threshold": 40,
     "prolonged_focus_minutes": 45,
@@ -469,11 +468,11 @@ def get_attention_history(session: Session, days: int = 14) -> AttentionHistoryR
             AttentionHistoryPoint(
                 target_date=r.target_date,
                 attention_score=int(round(float(r.score or 0))),
-                attention_level=(r.attention_level or "MEDIUM"),  # type: ignore[arg-type]
+                attention_level=(r.attention_level or "MEDIUM"), 
                 average_focus_duration=int(round(float(r.average_focus_seconds or 0) / 60.0)),
                 distraction_count=r.distraction_count or 0,
                 focus_completion_rate=round(float(r.focus_completion_rate or 0.0), 2),
-                attention_trend=(r.trend or "STABLE"),  # type: ignore[arg-type]
+                attention_trend=(r.trend or "STABLE"),  
             )
         )
 
