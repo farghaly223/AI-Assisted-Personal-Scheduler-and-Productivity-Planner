@@ -28,27 +28,28 @@ def database_conflict(error: sa.exc.DBAPIError) -> APIError:
 
 def save_version(session: Session, *, parent_version_id, window_start, window_end, rows, omissions, issues,
                  origin: str, explanation: str | None, snapshot: dict) -> ScheduleVersion:
-    """Insert a draft with its items/omissions/issues, then publish it."""
+    """Insert a draft with its items/omissions/issues, then publish it.
+
+    Schedules and versions use explicit column lists: the ORM would also send NULL for columns the
+    runtime role may not insert (schedules.current_version_id, schedule_versions.published_at).
+    """
     user_id = session.info["user_id"]
     schedule = session.scalar(sa.select(Schedule).where(Schedule.user_id == user_id).with_for_update())
     if schedule is None:
-        schedule = Schedule(user_id=user_id)
-        session.add(schedule)
-        session.flush()
+        session.execute(sa.insert(Schedule).values(user_id=user_id))
+        schedule = session.scalar(sa.select(Schedule).where(Schedule.user_id == user_id).with_for_update())
     if schedule.current_version_id != parent_version_id:
         raise APIError(409, "conflict", "The schedule changed in the meantime; try again")
 
     number = (session.scalar(sa.select(sa.func.max(ScheduleVersion.version_number))
                              .where(ScheduleVersion.schedule_id == schedule.id)) or 0) + 1
     timezone_name = session.scalar(sa.select(UserPreferences.timezone).where(UserPreferences.user_id == user_id)) or "UTC"
-    version = ScheduleVersion(
+    version_id = session.scalar(sa.insert(ScheduleVersion).values(
         user_id=user_id, schedule_id=schedule.id, version_number=number, parent_version_id=parent_version_id,
         window_start_at=window_start, window_end_at=window_end, timezone=timezone_name, origin=origin,
-        explanation=explanation, input_snapshot=snapshot)
-    session.add(version)
-    session.flush()
+        explanation=explanation, input_snapshot=snapshot).returning(ScheduleVersion.id))
 
-    items = [ScheduleItem(user_id=user_id, schedule_version_id=version.id, logical_key=row.logical_key,
+    items = [ScheduleItem(user_id=user_id, schedule_version_id=version_id, logical_key=row.logical_key,
                           kind=row.kind, task_id=row.task_id, event_id=row.event_id,
                           event_occurrence_date=row.event_occurrence_date, label=row.label,
                           start_at=row.start_at, end_at=row.end_at, is_locked=row.is_locked) for row in rows]
@@ -56,19 +57,19 @@ def save_version(session: Session, *, parent_version_id, window_start, window_en
     session.flush()
 
     for omission in omissions:
-        session.add(UnscheduledTask(user_id=user_id, schedule_version_id=version.id, task_id=omission.task_id,
+        session.add(UnscheduledTask(user_id=user_id, schedule_version_id=version_id, task_id=omission.task_id,
                                     reason_code=omission.reason_code, explanation=omission.explanation))
     for issue in issues:  # blocking ERRORs are rejected earlier; keep warnings for the record
         session.add(ScheduleValidationIssue(
-            user_id=user_id, schedule_version_id=version.id, item_id=items[issue.item_index].id,
+            user_id=user_id, schedule_version_id=version_id, item_id=items[issue.item_index].id,
             related_item_id=items[issue.related_index].id if issue.related_index is not None else None,
             severity=issue.severity, code=issue.code, message=issue.message))
     session.flush()
 
-    session.execute(sa.update(ScheduleVersion).where(ScheduleVersion.id == version.id).values(status="PUBLISHED"))
+    session.execute(sa.update(ScheduleVersion).where(ScheduleVersion.id == version_id).values(status="PUBLISHED"))
     session.flush()
-    session.refresh(version)
-    return version
+    return session.scalar(sa.select(ScheduleVersion).where(ScheduleVersion.id == version_id)
+                          .execution_options(populate_existing=True))
 
 
 def save_plan(session: Session, plan: Plan, *, origin: str = "GENERATED", explanation: str | None = None) -> ScheduleVersion:
