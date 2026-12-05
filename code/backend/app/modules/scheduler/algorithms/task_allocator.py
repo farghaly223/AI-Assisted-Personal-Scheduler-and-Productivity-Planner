@@ -108,7 +108,7 @@ def allocate_tasks_to_slots(tasks: list[TaskToSchedule], free_slots: list[Interv
             continue
         for number, (start, end) in enumerate(plan, start=1):
             result.placements.append(Placement(task.task_id, start, end, number))
-        free = subtract_intervals(free, [Interval(start, end) for start, end in plan])
-    result.placements.sort(key=lambda placement: placement.start)
+        free = subtract_intervals(free, [Interval(start, end) for start, end in plan], merge_free=False)
+        result.placements.sort(key=lambda placement: placement.start)
     result.remaining_slots = free
     return result

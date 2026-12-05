@@ -48,7 +48,7 @@ def detect_deadline_violations(items: list[PlannedItem]) -> list[ValidationIssue
 
 
 def detect_availability_violations(items: list[PlannedItem], availability: list[Interval]) -> list[ValidationIssue]:
-    free = merge_intervals(availability)
+    free = availability  # not merged: a placement must fit inside a single availability window
     issues = []
     for index, item in enumerate(items):
         if item.kind != "TASK" or item.is_fixed:

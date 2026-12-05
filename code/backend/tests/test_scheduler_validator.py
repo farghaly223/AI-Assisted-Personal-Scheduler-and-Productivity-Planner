@@ -55,6 +55,7 @@ def test_fixed_task_may_be_outside_availability():
     assert validate_schedule(items, availability=[Interval(utc(9), utc(17))]) == []
 
 
-def test_task_spanning_two_touching_availability_windows_is_ok():
+def test_task_spanning_two_touching_availability_windows_is_flagged():
     availability = [Interval(utc(9), utc(12)), Interval(utc(12), utc(17))]
-    assert validate_schedule([task(utc(11), utc(13))], availability=availability) == []
+    issues = validate_schedule([task(utc(11), utc(13))], availability=availability)
+    assert codes(issues) == ["OUTSIDE_AVAILABILITY"]

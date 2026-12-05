@@ -1,7 +1,8 @@
 """Pure time-interval helpers for the Scheduler. No database, no FastAPI."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time, timezone
+from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)
@@ -37,9 +38,13 @@ def merge_intervals(intervals):
     return merged
 
 
-def subtract_intervals(free, busy):
-    """Remove every busy interval from the free intervals."""
-    result = merge_intervals(free)
+def subtract_intervals(free, busy, merge_free=True):
+    """Remove every busy interval from the free intervals.
+
+    merge_free=False keeps the free intervals separate even when they touch (used for availability
+    windows: the database requires a flexible placement to fit inside ONE window).
+    """
+    result = merge_intervals(free) if merge_free else sorted(free, key=lambda interval: interval.start)
     for block in merge_intervals(busy):
         next_result = []
         for piece in result:
@@ -52,3 +57,16 @@ def subtract_intervals(free, busy):
                 next_result.append(Interval(block.end, piece.end))
         result = next_result
     return result
+
+
+def resolve_local_time(day: date, wall_time: time, zone: ZoneInfo) -> datetime | None:
+    """UTC instant of a local wall time, or None when it does not exist or happens twice (DST change).
+
+    The database refuses such times, so callers skip the occurrence instead of failing the schedule.
+    """
+    naive = datetime.combine(day, wall_time)
+    first = naive.replace(tzinfo=zone, fold=0)
+    second = naive.replace(tzinfo=zone, fold=1)
+    if first.utcoffset() != second.utcoffset():
+        return None
+    return first.astimezone(timezone.utc)

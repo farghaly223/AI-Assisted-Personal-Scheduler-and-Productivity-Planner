@@ -87,3 +87,7 @@ def test_placements_never_overlap():
     result = allocate_tasks_to_slots(tasks, [Interval(at(9), at(14))])
     ordered = sorted(spans(result))
     assert all(a_end <= b_start for (_, a_end), (b_start, _) in zip(ordered, ordered[1:]))
+
+def test_adjacent_slots_are_not_merged():
+    result = allocate_tasks_to_slots([task(240)], [Interval(at(9), at(12)), Interval(at(12), at(17))])
+    assert spans(result) == [(at(12), at(16))]

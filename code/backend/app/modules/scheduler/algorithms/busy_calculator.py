@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from app.modules.scheduler.algorithms.time_intervals import Interval
+from app.modules.scheduler.algorithms.time_intervals import Interval, resolve_local_time
 
 
 @dataclass(frozen=True)
@@ -20,11 +20,9 @@ def _overlaps_range(interval: Interval, range_start: datetime, range_end: dateti
     return interval.start < range_end and range_start < interval.end
 
 
-def _local_to_utc(day: date, wall_time, zone: ZoneInfo) -> datetime:
-    return datetime.combine(day, wall_time, tzinfo=zone).astimezone(timezone.utc)
-
-
 def _expand_weekly(event, range_start: datetime, range_end: datetime) -> list[BusyBlock]:
+    """Weekly occurrences in the range. An occurrence whose local start or end does not exist or
+    happens twice (DST change) is skipped, because the database cannot represent it."""
     zone = ZoneInfo(event.recurrence_timezone)
     first = event.recurrence_first_date
     until = event.recurrence_until_date
@@ -35,11 +33,12 @@ def _expand_weekly(event, range_start: datetime, range_end: datetime) -> list[Bu
     day = first + timedelta(weeks=skip_weeks)
     blocks = []
     while until is None or day <= until:
-        start = _local_to_utc(day, event.recurrence_start_time, zone)
-        if start >= range_end:
+        approximate_start = datetime.combine(day, event.recurrence_start_time, tzinfo=zone).astimezone(timezone.utc)
+        if approximate_start >= range_end:
             break
-        end = _local_to_utc(day + timedelta(days=offset), event.recurrence_end_time, zone)
-        if end > start:
+        start = resolve_local_time(day, event.recurrence_start_time, zone)
+        end = resolve_local_time(day + timedelta(days=offset), event.recurrence_end_time, zone)
+        if start is not None and end is not None and end > start:
             interval = Interval(start, end)
             if _overlaps_range(interval, range_start, range_end):
                 blocks.append(BusyBlock("EVENT", event.event_id, interval, occurrence_date=day))

@@ -3,11 +3,10 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from app.modules.scheduler.algorithms.time_intervals import Interval, merge_intervals, subtract_intervals
+from app.modules.scheduler.algorithms.time_intervals import Interval, subtract_intervals
 
-# Assumption to confirm with the database owner:
-# True  -> availability_windows.weekday 0 = Monday (like Python's weekday())
-# False -> 0 = Sunday
+# Assumption confirmed in docs/database-migrations.md:
+# availability_windows.weekday 0 = Monday ... 6 = Sunday (like Python's weekday()).
 MONDAY_IS_ZERO = True
 
 
@@ -25,7 +24,11 @@ def _valid_on(window, day) -> bool:
 
 
 def expand_availability(windows, range_start: datetime, range_end: datetime) -> list[Interval]:
-    """Turn weekly availability rules into concrete intervals inside the range."""
+    """Turn weekly availability rules into concrete intervals inside the range.
+
+    Windows are NOT merged: the database requires a flexible placement to fit inside a single window,
+    so two touching windows (09-12 and 12-17) must stay two separate intervals.
+    """
     if range_start.tzinfo is None or range_end.tzinfo is None:
         raise ValueError("Range endpoints must be timezone-aware")
     found = []
@@ -45,12 +48,12 @@ def expand_availability(windows, range_start: datetime, range_end: datetime) -> 
                 if clipped_start < clipped_end:
                     found.append(Interval(clipped_start, clipped_end))
             day += timedelta(days=1)
-    return merge_intervals(found)
+    return sorted(set(found), key=lambda interval: interval.start)
 
 
 def calculate_available_slots(windows, busy: list[Interval], range_start: datetime,
                               range_end: datetime, minimum_minutes: int = 1) -> list[Interval]:
     """Available time = availability windows minus busy intervals."""
     free = expand_availability(windows, range_start, range_end)
-    available = subtract_intervals(free, busy)
+    available = subtract_intervals(free, busy, merge_free=False)
     return [slot for slot in available if slot.minutes >= minimum_minutes]
