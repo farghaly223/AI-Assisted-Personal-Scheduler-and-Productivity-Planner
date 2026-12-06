@@ -15,7 +15,6 @@ TaskPriority = Literal["LOW", "MEDIUM", "HIGH", "URGENT"]
 DetectedPattern = Literal["PROLONGED_FOCUS", "ATTENTION_DROP", "HIGH_DISTRACTION", "NORMAL"]
 
 
-
 class FocusSessionStart(Contract):
     planned_duration_minutes: int = Field(gt=0, le=480)
     task_id: UUID | None = None
@@ -38,7 +37,6 @@ class FocusSessionRead(Contract):
     schedule_item_id: UUID | None = None
     status: FocusSessionStatus
     created_at: datetime
-
 
 
 class DistractionCreate(Contract):
@@ -68,6 +66,20 @@ class DistractionRead(Contract):
     status: str
 
 
+class ScreenTimeMetrics(Contract):
+    daily_usage_minutes: int = Field(default=0, ge=0, le=1440)
+    unlock_count: int = Field(default=0, ge=0, le=1000)
+    app_switches: int = Field(default=0, ge=0, le=2000)
+    night_usage_minutes: int = Field(default=0, ge=0, le=600)
+
+
+class AttentionFactors(Contract):
+    screen_time_factor: float = Field(ge=0.0, le=1.0)
+    completion_rate_factor: float = Field(ge=0.0, le=1.0)
+    skip_rate_factor: float = Field(ge=0.0, le=1.0)
+    continuous_focus_minutes: int = Field(ge=0)
+    distraction_penalty: float = Field(ge=0.0, le=40.0)
+
 
 class FocusRecommendation(Contract):
     recommended_focus_minutes: int = Field(ge=10, le=120)
@@ -75,20 +87,26 @@ class FocusRecommendation(Contract):
     shortened_due_to_drop: bool
     task_priority: TaskPriority
     attention_level: AttentionLevel
+    suggested_activity: str | None = None
     reason: str
     updated_at: datetime
-
 
 
 class AttentionCalculateRequest(Contract):
     target_date: date
     timezone: ZoneName = "Africa/Cairo"
     task_priority: TaskPriority = "MEDIUM"
+    screen_time: ScreenTimeMetrics | None = None
+    questionnaire_baseline_score: int | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="Optional baseline score (0-100) from SAS/IAT questionnaire (Section 2.4 [13], [14])",
+    )
     calculation_key: UUID
 
 
 class AttentionEngineOutput(Contract):
-    """Exact output contract consumed by Scheduler, Decision Engine, and Dynamic Rescheduling."""
     attention_score: int = Field(ge=0, le=100)
     attention_level: AttentionLevel
     confidence_score: float = Field(ge=0.0, le=1.0)
@@ -97,8 +115,12 @@ class AttentionEngineOutput(Contract):
     distraction_count: int = Field(ge=0)
     distraction_duration: int = Field(ge=0)
     focus_completion_rate: float = Field(ge=0.0, le=1.0)
+    skip_rate: float = Field(ge=0.0, le=1.0)
+    continuous_focus_minutes: int = Field(ge=0)
+    prolonged_low_attention: bool = False
     attention_trend: AttentionTrend
     detected_patterns: list[DetectedPattern] = Field(default_factory=list)
+    factors: AttentionFactors | None = None
     recommendation: FocusRecommendation | None = None
 
 

@@ -14,6 +14,7 @@ from app.modules.attention.models import AttentionScore, DistractionEvent
 from app.modules.attention.schemas import (
     AttentionCalculateRequest,
     AttentionEngineOutput,
+    AttentionFactors,
     AttentionHistoryPoint,
     AttentionHistoryResponse,
     AttentionLevel,
@@ -24,13 +25,14 @@ from app.modules.attention.schemas import (
     FocusRecommendation,
     FocusSessionEnd,
     FocusSessionStart,
+    ScreenTimeMetrics,
     TaskPriority,
 )
 from app.modules.user.services.profiles import ensure_profile
 
-CALCULATION_VERSION = "attention_engine_v1.1"
+CALCULATION_VERSION = "attention_engine_v2.0_fusion"
 
- ATTENTION_RULES: dict[str, int | float] = {
+ATTENTION_RULES: dict[str, int | float] = {
     "high_score_threshold": 70,
     "medium_score_threshold": 40,
     "prolonged_focus_minutes": 45,
@@ -38,6 +40,10 @@ CALCULATION_VERSION = "attention_engine_v1.1"
     "significant_drop_delta": 15,
     "trend_delta": 5,
     "deep_focus_benchmark_minutes": 45.0,
+    # Three-channel feature fusion weights (Section 2.4 [18])
+    "weight_behavioral": 0.55,
+    "weight_screen_time": 0.30,
+    "weight_questionnaire": 0.15,
 }
 
 
@@ -50,21 +56,85 @@ def _classify_level(score: int) -> AttentionLevel:
     return "LOW"
 
 
+def _compute_screen_time_factor(
+    metrics: ScreenTimeMetrics | None,
+    distraction_count: int,
+    total_distraction_seconds: int,
+) -> float:
+    
+    if metrics is None:
+        # Fallback estimation from logged distraction telemetry when OS telemetry is omitted
+        inferred_usage = total_distraction_seconds / 60.0
+        penalty = min(0.75, (distraction_count * 0.08) + (inferred_usage / 120.0) * 0.35)
+        return round(max(0.15, 1.0 - penalty), 4)
+
+    usage_penalty = min(0.40, (metrics.daily_usage_minutes / 360.0) * 0.40)
+    unlock_penalty = min(0.25, (metrics.unlock_count / 100.0) * 0.25)
+    switch_penalty = min(0.20, (metrics.app_switches / 150.0) * 0.20)
+    night_penalty = min(0.15, (metrics.night_usage_minutes / 90.0) * 0.15)
+    factor = 1.0 - (usage_penalty + unlock_penalty + switch_penalty + night_penalty)
+    return round(max(0.0, min(1.0, factor)), 4)
+
+
+def _compute_continuous_focus_minutes(
+    completed_sessions: list[FocusSession],
+    distractions: list[DistractionEvent],
+) -> int:
+    """Finds the longest uninterrupted focus interval across completed sessions."""
+    longest_seconds = 0.0
+    for s in completed_sessions:
+        if not s.start_time or not s.end_time:
+            if s.duration_minutes:
+                longest_seconds = max(longest_seconds, s.duration_minutes * 60.0)
+            continue
+
+        session_distractions = sorted(
+            [
+                d
+                for d in distractions
+                if d.focus_session_id == s.id and d.start_at >= s.start_time and d.end_at <= s.end_time
+            ],
+            key=lambda x: x.start_at,
+        )
+        if not session_distractions:
+            longest_seconds = max(longest_seconds, (s.end_time - s.start_time).total_seconds())
+            continue
+
+        cursor = s.start_time
+        for d in session_distractions:
+            longest_seconds = max(longest_seconds, (d.start_at - cursor).total_seconds())
+            cursor = max(cursor, d.end_at)
+        longest_seconds = max(longest_seconds, (s.end_time - cursor).total_seconds())
+
+    return int(round(max(0.0, longest_seconds) / 60.0))
+
+
 def _detect_patterns(
     *,
     score: int,
     prev_score: float | None,
-    avg_focus_minutes: int,
+    continuous_focus_minutes: int,
     distraction_count: int,
 ) -> list[DetectedPattern]:
     patterns: list[DetectedPattern] = []
-    if avg_focus_minutes >= ATTENTION_RULES["prolonged_focus_minutes"]:
+    if continuous_focus_minutes >= ATTENTION_RULES["prolonged_focus_minutes"]:
         patterns.append("PROLONGED_FOCUS")
     if prev_score is not None and (prev_score - score) >= ATTENTION_RULES["significant_drop_delta"]:
         patterns.append("ATTENTION_DROP")
     if distraction_count >= ATTENTION_RULES["high_distraction_count"]:
         patterns.append("HIGH_DISTRACTION")
     return patterns or ["NORMAL"]
+
+
+def _choose_habit_substitution(level: AttentionLevel, patterns: list[DetectedPattern]) -> str | None:
+    """Proposes an offline habit-substitution break activity per Section 2.4 [16] & [17]."""
+    if "HIGH_DISTRACTION" in patterns:
+        return "10-minute brisk walk away from screens (habit substitution to reset digital craving)"
+    if "ATTENTION_DROP" in patterns or level == "LOW":
+        return "5-minute guided breathing or stretching without phone notifications"
+    if "PROLONGED_FOCUS" in patterns:
+        return "15-minute light physical movement or hydration break to relieve cognitive fatigue"
+    return None
 
 
 def _build_recommendation(
@@ -81,26 +151,27 @@ def _build_recommendation(
     priority_bonus = {"LOW": -5, "MEDIUM": 0, "HIGH": 5, "URGENT": 10}[task_priority]
     recommended_focus = max(15, min(90, base_focus + priority_bonus))
     recommended_break = base_break
+    suggested_activity = _choose_habit_substitution(level, patterns)
 
     shortened = "ATTENTION_DROP" in patterns or level == "LOW"
     if "ATTENTION_DROP" in patterns:
         recommended_focus = max(15, int(round(recommended_focus * 0.7)))
         recommended_break = min(15, recommended_break + 3)
         reason = (
-            f"Focus session shortened to {recommended_focus} min due to a significant attention drop "
-            f"(score {score}/100) for {task_priority} priority task."
+            f"If attention drops ({score}/100), shorten focus block to {recommended_focus} min "
+            f"with a {recommended_break}-minute recovery break for {task_priority} priority task."
         )
     elif level == "LOW":
         recommended_focus = min(recommended_focus, 20)
         reason = (
-            f"Short {recommended_focus}-minute micro-focus session recommended due to LOW attention "
-            f"({score}/100) with a {recommended_break}-minute recovery break."
+            f"Low attention detected ({score}/100); start a {recommended_focus}-minute Pomodoro block "
+            f"followed by a {recommended_break}-minute screen-free break."
         )
     elif "PROLONGED_FOCUS" in patterns:
         recommended_break = min(20, recommended_break + 5)
         reason = (
-            f"Prolonged focus detected; {recommended_focus}-minute session paired with an extended "
-            f"{recommended_break}-minute break to prevent fatigue."
+            f"Prolonged focus detected; pair a {recommended_focus}-minute session with an extended "
+            f"{recommended_break}-minute break to prevent cognitive fatigue."
         )
     else:
         reason = (
@@ -114,6 +185,7 @@ def _build_recommendation(
         shortened_due_to_drop=shortened,
         task_priority=task_priority,
         attention_level=level,
+        suggested_activity=suggested_activity,
         reason=reason,
         updated_at=updated_at or datetime.now(UTC),
     )
@@ -258,9 +330,11 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
 
     finished_sessions = [s for s in sessions if s.status in ("COMPLETED", "CANCELLED", "ABANDONED")]
     completed_sessions = [s for s in sessions if s.status == "COMPLETED"]
+    skipped_sessions = [s for s in sessions if s.status in ("CANCELLED", "ABANDONED")]
 
     total_finished = len(finished_sessions)
     completion_rate = round(len(completed_sessions) / total_finished, 4) if total_finished > 0 else 0.0
+    skip_rate = round(len(skipped_sessions) / total_finished, 4) if total_finished > 0 else 0.0
 
     focus_seconds_list = []
     for s in completed_sessions:
@@ -271,26 +345,62 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
 
     avg_focus_seconds = round(sum(focus_seconds_list) / len(focus_seconds_list), 3) if focus_seconds_list else 0.0
     avg_focus_minutes = int(round(avg_focus_seconds / 60.0))
+    continuous_focus_minutes = _compute_continuous_focus_minutes(completed_sessions, distractions)
 
     distraction_count = len(distractions)
     total_distraction_seconds = int(
         sum(max(0.0, (d.end_at - d.start_at).total_seconds()) for d in distractions)
     )
 
-    if total_finished == 0 and distraction_count == 0:
-        raw_score = 50
-        confidence = 0.25
-        explanation = "No focus sessions recorded for this date; baseline neutral score assigned."
-    else:
-        benchmark = float(ATTENTION_RULES["deep_focus_benchmark_minutes"])
-        duration_factor = min(1.0, (avg_focus_seconds / 60.0) / benchmark)
-        base_score = (completion_rate * 60.0) + (duration_factor * 40.0)
-        distraction_penalty = min(40.0, (distraction_count * 4.0) + (total_distraction_seconds / 60.0) * 0.5)
-        raw_score = int(round(max(0.0, min(100.0, base_score - distraction_penalty))))
-        confidence = round(min(0.98, 0.45 + (total_finished * 0.12)), 4)
+    screen_time_factor = _compute_screen_time_factor(
+        payload.screen_time,
+        distraction_count=distraction_count,
+        total_distraction_seconds=total_distraction_seconds,
+    )
+    screen_time_score = screen_time_factor * 100.0
+
+    benchmark = float(ATTENTION_RULES["deep_focus_benchmark_minutes"])
+    duration_factor = min(1.0, (avg_focus_seconds / 60.0) / benchmark)
+    distraction_penalty = round(
+        min(40.0, (distraction_count * 4.0) + (total_distraction_seconds / 60.0) * 0.5), 2
+    )
+
+    if total_finished == 0 and distraction_count == 0 and payload.screen_time is None:
+        raw_score = payload.questionnaire_baseline_score if payload.questionnaire_baseline_score is not None else 50
+        confidence = 0.35 if payload.questionnaire_baseline_score is not None else 0.25
         explanation = (
-            f"Calculated from {total_finished} session(s) ({len(completed_sessions)} completed, "
-            f"completion rate {completion_rate:.0%}) and {distraction_count} distraction(s)."
+            "No focus sessions recorded for this date; initialized from questionnaire baseline."
+            if payload.questionnaire_baseline_score is not None
+            else "No focus sessions recorded for this date; baseline neutral score assigned."
+        )
+    else:
+        behavioral_base = (completion_rate * 60.0) + (duration_factor * 40.0) if total_finished > 0 else 55.0
+        behavioral_score = max(0.0, min(100.0, behavioral_base - distraction_penalty))
+
+        # Three-channel Feature Fusion (Section 2.4 [18])
+        w_beh = float(ATTENTION_RULES["weight_behavioral"])
+        w_scr = float(ATTENTION_RULES["weight_screen_time"])
+        w_qst = float(ATTENTION_RULES["weight_questionnaire"])
+
+        if payload.questionnaire_baseline_score is not None:
+            fused = (
+                (behavioral_score * w_beh)
+                + (screen_time_score * w_scr)
+                + (float(payload.questionnaire_baseline_score) * w_qst)
+            )
+        else:
+            # Re-normalize behavioral and screen-time weights when questionnaire is omitted
+            total_w = w_beh + w_scr
+            fused = (behavioral_score * (w_beh / total_w)) + (screen_time_score * (w_scr / total_w))
+
+        raw_score = int(round(max(0.0, min(100.0, fused))))
+        signal_count = (1 if total_finished > 0 else 0) + (1 if payload.screen_time else 0) + (
+            1 if payload.questionnaire_baseline_score is not None else 0
+        )
+        confidence = round(min(0.98, 0.45 + (total_finished * 0.10) + (signal_count * 0.08)), 4)
+        explanation = (
+            f"Fused behavioral ({behavioral_score:.0f}/100 across {total_finished} session(s), "
+            f"{distraction_count} distraction(s)) and screen-time factor ({screen_time_factor:.0%})."
         )
 
     level = _classify_level(raw_score)
@@ -306,6 +416,9 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
         .limit(1)
     )
     prev_score_val = float(prev_score_row.score) if (prev_score_row and prev_score_row.score is not None) else None
+    prev_level = prev_score_row.attention_level if prev_score_row else None
+
+    prolonged_low = level == "LOW" and prev_level == "LOW"
 
     trend_delta = ATTENTION_RULES["trend_delta"]
     if prev_score_val is not None:
@@ -322,7 +435,7 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
     patterns = _detect_patterns(
         score=raw_score,
         prev_score=prev_score_val,
-        avg_focus_minutes=avg_focus_minutes,
+        continuous_focus_minutes=continuous_focus_minutes,
         distraction_count=distraction_count,
     )
     recommendation = _build_recommendation(
@@ -330,6 +443,13 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
         level=level,
         patterns=patterns,
         task_priority=payload.task_priority,
+    )
+    factors = AttentionFactors(
+        screen_time_factor=screen_time_factor,
+        completion_rate_factor=completion_rate,
+        skip_rate_factor=skip_rate,
+        continuous_focus_minutes=continuous_focus_minutes,
+        distraction_penalty=distraction_penalty,
     )
 
     record = AttentionScore(
@@ -347,13 +467,19 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
         trend=trend,
         calculation_key=payload.calculation_key,
         calculation_version=CALCULATION_VERSION,
-        input_schema_version=1,
+        input_schema_version=2,
         input_snapshot={
             "target_date": str(payload.target_date),
             "timezone": payload.timezone,
             "task_priority": payload.task_priority,
             "sessions_analyzed": total_finished,
             "completed_sessions": len(completed_sessions),
+            "skip_rate": skip_rate,
+            "continuous_focus_minutes": continuous_focus_minutes,
+            "prolonged_low_attention": prolonged_low,
+            "screen_time": payload.screen_time.model_dump(mode="json") if payload.screen_time else None,
+            "questionnaire_baseline_score": payload.questionnaire_baseline_score,
+            "factors": factors.model_dump(mode="json"),
             "distractions_analyzed": distraction_count,
             "detected_patterns": patterns,
             "recommendation": recommendation.model_dump(mode="json"),
@@ -370,7 +496,7 @@ def get_latest_attention_output(
     target_date: date | None = None,
     task_priority: TaskPriority = "MEDIUM",
 ) -> AttentionEngineOutput:
-    """Returns the exact JSON contract needed by Scheduler, Decision Engine & Dynamic Rescheduling."""
+    
     profile = ensure_profile(session)
     stmt = sa.select(AttentionScore).where(
         AttentionScore.user_id == profile.id,
@@ -397,8 +523,18 @@ def get_latest_attention_output(
             distraction_count=0,
             distraction_duration=0,
             focus_completion_rate=0.0,
+            skip_rate=0.0,
+            continuous_focus_minutes=0,
+            prolonged_low_attention=False,
             attention_trend="STABLE",
             detected_patterns=["NORMAL"],
+            factors=AttentionFactors(
+                screen_time_factor=1.0,
+                completion_rate_factor=0.0,
+                skip_rate_factor=0.0,
+                continuous_focus_minutes=0,
+                distraction_penalty=0.0,
+            ),
             recommendation=default_rec,
         )
 
@@ -406,7 +542,12 @@ def get_latest_attention_output(
     level: AttentionLevel = row.attention_level  # type: ignore[assignment]
     avg_minutes = int(round(float(row.average_focus_seconds or 0) / 60.0))
     dist_minutes = int(round((row.total_distraction_seconds or 0) / 60.0))
-    patterns = _extract_patterns(row, score_int, avg_minutes)
+    snap = row.input_snapshot or {}
+    skip_rate = float(snap.get("skip_rate", 0.0))
+    continuous_mins = int(snap.get("continuous_focus_minutes", avg_minutes))
+    prolonged_low = bool(snap.get("prolonged_low_attention", False))
+    factors = _extract_factors(row, avg_minutes, skip_rate, continuous_mins)
+    patterns = _extract_patterns(row, score_int, continuous_mins)
     rec = _build_recommendation(
         score=score_int,
         level=level,
@@ -424,8 +565,12 @@ def get_latest_attention_output(
         distraction_count=row.distraction_count or 0,
         distraction_duration=dist_minutes,
         focus_completion_rate=round(float(row.focus_completion_rate or 0.0), 2),
+        skip_rate=round(skip_rate, 2),
+        continuous_focus_minutes=continuous_mins,
+        prolonged_low_attention=prolonged_low,
         attention_trend=(row.trend or "STABLE"),  # type: ignore[arg-type]
         detected_patterns=patterns,
+        factors=factors,
         recommendation=rec,
     )
 
@@ -455,7 +600,6 @@ def get_attention_history(session: Session, days: int = 14) -> AttentionHistoryR
         )
     )
 
-    # Keep latest calculation per date
     by_date: dict[date, AttentionScore] = {}
     for r in rows:
         if r.target_date not in by_date:
@@ -472,7 +616,7 @@ def get_attention_history(session: Session, days: int = 14) -> AttentionHistoryR
                 average_focus_duration=int(round(float(r.average_focus_seconds or 0) / 60.0)),
                 distraction_count=r.distraction_count or 0,
                 focus_completion_rate=round(float(r.focus_completion_rate or 0.0), 2),
-                attention_trend=(r.trend or "STABLE"),  
+                attention_trend=(r.trend or "STABLE"),  # type: ignore[arg-type]
             )
         )
 
@@ -501,15 +645,44 @@ def get_attention_history(session: Session, days: int = 14) -> AttentionHistoryR
     )
 
 
-def _extract_patterns(row: AttentionScore, score_int: int, avg_minutes: int) -> list[DetectedPattern]:
+def _extract_factors(
+    row: AttentionScore,
+    avg_minutes: int,
+    skip_rate: float,
+    continuous_mins: int,
+) -> AttentionFactors:
+    snap = row.input_snapshot or {}
+    saved = snap.get("factors")
+    if isinstance(saved, dict):
+        return AttentionFactors.model_validate(saved)
+    return AttentionFactors(
+        screen_time_factor=_compute_screen_time_factor(
+            None,
+            distraction_count=row.distraction_count or 0,
+            total_distraction_seconds=row.total_distraction_seconds or 0,
+        ),
+        completion_rate_factor=round(float(row.focus_completion_rate or 0.0), 4),
+        skip_rate_factor=round(skip_rate, 4),
+        continuous_focus_minutes=continuous_mins,
+        distraction_penalty=round(
+            min(
+                40.0,
+                ((row.distraction_count or 0) * 4.0) + ((row.total_distraction_seconds or 0) / 60.0) * 0.5,
+            ),
+            2,
+        ),
+    )
+
+
+def _extract_patterns(row: AttentionScore, score_int: int, continuous_mins: int) -> list[DetectedPattern]:
     snap = row.input_snapshot or {}
     saved = snap.get("detected_patterns")
     if isinstance(saved, list) and saved:
-        return saved  # type: ignore[return-value]
+        return saved  
     return _detect_patterns(
         score=score_int,
         prev_score=None,
-        avg_focus_minutes=avg_minutes,
+        continuous_focus_minutes=continuous_mins,
         distraction_count=row.distraction_count or 0,
     )
 
@@ -518,8 +691,13 @@ def _to_score_read(row: AttentionScore, task_priority: TaskPriority = "MEDIUM") 
     score_int = int(round(float(row.score or 0)))
     avg_minutes = int(round(float(row.average_focus_seconds or 0) / 60.0))
     dist_minutes = int(round((row.total_distraction_seconds or 0) / 60.0))
-    level: AttentionLevel = (row.attention_level or "MEDIUM")  # type: ignore[assignment]
-    patterns = _extract_patterns(row, score_int, avg_minutes)
+    level: AttentionLevel = (row.attention_level or "MEDIUM")
+    snap = row.input_snapshot or {}
+    skip_rate = float(snap.get("skip_rate", 0.0))
+    continuous_mins = int(snap.get("continuous_focus_minutes", avg_minutes))
+    prolonged_low = bool(snap.get("prolonged_low_attention", False))
+    factors = _extract_factors(row, avg_minutes, skip_rate, continuous_mins)
+    patterns = _extract_patterns(row, score_int, continuous_mins)
     rec = _build_recommendation(
         score=score_int,
         level=level,
@@ -542,8 +720,12 @@ def _to_score_read(row: AttentionScore, task_priority: TaskPriority = "MEDIUM") 
         distraction_count=row.distraction_count or 0,
         distraction_duration=dist_minutes,
         focus_completion_rate=round(float(row.focus_completion_rate or 0.0), 2),
+        skip_rate=round(skip_rate, 2),
+        continuous_focus_minutes=continuous_mins,
+        prolonged_low_attention=prolonged_low,
         attention_trend=(row.trend or "STABLE"),  # type: ignore[arg-type]
         detected_patterns=patterns,
+        factors=factors,
         recommendation=rec,
         explanation=row.explanation,
         calculated_at=row.calculated_at,
