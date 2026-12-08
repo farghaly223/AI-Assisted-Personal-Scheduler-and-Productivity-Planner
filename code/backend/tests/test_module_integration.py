@@ -53,6 +53,7 @@ def list_probe(session: SessionDep):
     base_head = ScriptDirectory.from_config(cfg).get_current_head()
     try:
         load_module_models(("app.modules.probe",))
+        base_head = ScriptDirectory.from_config(cfg).get_current_head()
         revision = command.revision(cfg, message="temporary module probe", autogenerate=True)
         assert revision.down_revision == base_head
         text = revision.path
