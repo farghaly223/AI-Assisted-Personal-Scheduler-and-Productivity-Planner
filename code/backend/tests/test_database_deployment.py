@@ -1,32 +1,52 @@
-"""The deployed-Energy SQL upgrade matches one Alembic history and preserves data."""
+"""The deployment SQL matches the Alembic history and preserves existing data."""
 
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from psycopg import sql
 import psycopg
 import pytest
 
-from app.core.config import BACKEND_ROOT
+from app.core.config import BACKEND_ROOT, Settings
+from app.core.database import Database, create_database_engine
+from app.main import create_app
 from scripts.provision_runtime import connect_admin
 from tests.database_support import staged_database
-from tests.test_final_database import FINAL_TABLES
+from tests.test_final_database import FINAL_REVISION, FINAL_TABLES
 
 
-SCRIPTS = {"0002_energy": "upgrade_from_0002_energy.sql"}
+EXPORT_START = "0003_dayli_foundation"
+UPGRADE_EXPORT = BACKEND_ROOT / "review" / f"upgrade_from_{EXPORT_START}.sql"
 
 
 def test_manual_sql_exports_exist_without_credentials_or_auth_fixtures():
-    for name in SCRIPTS.values():
-        path = BACKEND_ROOT / "review" / name
-        assert path.is_file(), name
-        content = path.read_text(encoding="utf-8")
-        assert not content.startswith("\ufeff")
-        assert "0003_dayli_foundation" in content and "COMMIT;" in content
-        assert "CREATE TABLE auth." not in content and "CREATE SCHEMA auth" not in content
-        assert " PASSWORD " not in content and "postgresql+psycopg://" not in content
+    content = UPGRADE_EXPORT.read_text(encoding="utf-8")
+    assert content.startswith(f"-- DAYLI / Tempo: {EXPORT_START} -> {FINAL_REVISION}\n")
+    assert content.rstrip().endswith("COMMIT;")
+    assert "CREATE TABLE auth." not in content and "CREATE SCHEMA auth" not in content
+    assert " PASSWORD " not in content and "postgresql+psycopg://" not in content
+
+
+@pytest.mark.integration
+def test_core_readiness_and_profile_work_before_planning_schema(database, monkeypatch, signer):
+    with staged_database(database) as target:
+        monkeypatch.setenv("MIGRATION_DATABASE_URL", target.render_as_string(hide_password=False))
+        command.upgrade(Config(str(BACKEND_ROOT / "alembic.ini")), "0002_energy")
+        owner = uuid4()
+        with connect_admin(target) as connection:
+            connection.execute("INSERT INTO auth.users(id) VALUES (%s)", (owner,))
+        runtime = Database(create_database_engine(database.runtime_url.set(database=target.database)))
+        try:
+            with TestClient(create_app(settings=Settings(), database=runtime, verifier=signer.verifier)) as client:
+                assert client.get("/api/v1/health/ready").status_code == 200
+                response = client.get("/api/v1/profiles/me", headers={"Authorization": f"Bearer {signer.token(owner)}"})
+                assert response.status_code == 200
+                assert response.json()["id"] == str(owner)
+        finally:
+            runtime.dispose()
 
 
 def fingerprint(connection):
@@ -50,18 +70,39 @@ def fingerprint(connection):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("start", ["0002_energy"])
-def test_manual_installation_matches_alembic_for_every_deployment_path(database, monkeypatch, start):
+def test_manual_upgrade_from_foundation_matches_alembic(database, monkeypatch):
+    upgrade_sql = UPGRADE_EXPORT.read_text(encoding="utf-8")
     with staged_database(database) as target:
         cfg = Config(str(BACKEND_ROOT / "alembic.ini"))
         monkeypatch.setenv("MIGRATION_DATABASE_URL", target.render_as_string(hide_password=False))
-        if start != "base":
-            command.upgrade(cfg, start)
-        with connect_admin(target, autocommit=True) as connection:
-            connection.execute((BACKEND_ROOT / "review" / SCRIPTS[start]).read_text(encoding="utf-8"))
-            assert connection.execute("SELECT version_num FROM public.alembic_version").fetchone()[0] == "0003_dayli_foundation"
-            assert {r[0] for r in connection.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'")} == FINAL_TABLES | {"alembic_version"}
+        command.upgrade(cfg, "0002_energy")
+        with pytest.raises(psycopg.errors.RaiseException, match=f"requires revision {EXPORT_START}"):
+            with connect_admin(target, autocommit=True) as connection:
+                connection.execute(upgrade_sql)
+
+        command.upgrade(cfg, EXPORT_START)
+        owner = uuid4()
+        score_sql = "SELECT to_jsonb(s) FROM public.energy_scores AS s WHERE s.id=%s"
         with connect_admin(target) as connection:
+            connection.execute("INSERT INTO auth.users(id) VALUES (%s)", (owner,))
+            connection.execute("INSERT INTO public.profiles(id,full_name) VALUES (%s,'Existing test profile')", (owner,))
+            score_id = connection.execute("""
+                INSERT INTO public.energy_scores(user_id,target_date,status,timezone,calculation_key,
+                                                 calculation_version,input_snapshot,explanation)
+                VALUES (%s,CURRENT_DATE,'insufficient_data','UTC',%s,'fixture-v1','{}','Test score')
+                RETURNING id
+            """, (owner, uuid4())).fetchone()[0]
+            original_score = connection.execute(score_sql, (score_id,)).fetchone()[0]
+
+        with connect_admin(target, autocommit=True) as connection:
+            connection.execute(upgrade_sql)
+            assert connection.execute("SELECT version_num FROM public.alembic_version").fetchone()[0] == FINAL_REVISION
+            assert {r[0] for r in connection.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'")} == FINAL_TABLES | {"alembic_version"}
+        with pytest.raises(psycopg.errors.RaiseException, match=f"requires revision {EXPORT_START}"):
+            with connect_admin(target, autocommit=True) as connection:
+                connection.execute(upgrade_sql)
+        with connect_admin(target) as connection:
+            assert connection.execute(score_sql, (score_id,)).fetchone()[0] == original_score | {"erase_after": None}
             # Use psycopg for both paths so PostgreSQL arrays/types compare identically.
             with connect_admin(database.admin_url) as reference:
                 assert fingerprint(connection) == fingerprint(reference)
@@ -77,6 +118,9 @@ def test_upgrade_from_deployed_energy_preserves_every_existing_column(database, 
         owner, pending_owner = uuid4(),uuid4()
         start = datetime(2026, 11, 20, 23, tzinfo=timezone.utc)
         with connect_admin(target) as connection:
+            assert connection.execute(
+                "SELECT to_regclass('public.energy_feedback'), to_regclass('public.energy_score_revisions')"
+            ).fetchone() == (None, None)
             for user in (owner,pending_owner):
                 connection.execute("INSERT INTO auth.users(id) VALUES (%s)",(user,))
                 connection.execute("INSERT INTO public.profiles(id,full_name) VALUES (%s,'Existing test profile')",(user,))
@@ -98,24 +142,19 @@ def test_upgrade_from_deployed_energy_preserves_every_existing_column(database, 
                 cursor = connection.execute(sql.SQL("SELECT * FROM public.{} ORDER BY 1").format(sql.Identifier(name)))
                 original[name] = ([c.name for c in cursor.description],cursor.fetchall())
             auth_definition = connection.execute("SELECT pg_get_functiondef('auth.uid()'::regprocedure)").fetchone()[0]
-        with connect_admin(target,autocommit=True) as connection:
-            connection.execute((BACKEND_ROOT / "review/upgrade_from_0002_energy.sql").read_text(encoding="utf-8"))
+        command.upgrade(cfg, "head")
+        with connect_admin(target) as connection:
             for name,(columns,rows) in original.items():
                 result = connection.execute(sql.SQL("SELECT {} FROM public.{} ORDER BY 1").format(sql.SQL(",").join(map(sql.Identifier,columns)),sql.Identifier(name))).fetchall()
                 assert result == rows,name
             confirmed = connection.execute("SELECT confirmation_method,confirmed_start_at,confirmed_end_at FROM public.sleep_sessions WHERE id=%s",(sleep_id,)).fetchone()
             assert confirmed == ("LEGACY",start,start+timedelta(hours=8))
             assert connection.execute("SELECT confirmed_at,confirmed_start_at,confirmed_end_at FROM public.sleep_sessions WHERE id=%s",(pending_id,)).fetchone() == (None,None,None)
-            assert connection.execute("SELECT calculation_version,calculation_key,timezone FROM public.energy_scores WHERE id=%s",(score_id,)).fetchone() == ("legacy_unversioned",score_id,None)
+            assert connection.execute("SELECT calculation_version,calculation_key,timezone,erase_after FROM public.energy_scores WHERE id=%s",(score_id,)).fetchone() == ("legacy_unversioned",score_id,None,None)
             assert connection.execute("SELECT device_id=user_id,client_event_id=id,expires_at=created_at+INTERVAL '7 days' FROM public.sleep_usage_signals").fetchone() == (True,True,True)
             assert connection.execute("SELECT source,status,observed_start_at IS NULL FROM public.recovery_periods ORDER BY source").fetchall() == [("MANUAL","TAKEN",False),("PLANNED","PLANNED",True)]
             assert connection.execute("SELECT pg_get_functiondef('auth.uid()'::regprocedure)").fetchone()[0] == auth_definition
         with pytest.raises(psycopg.errors.CheckViolation),connect_admin(target) as connection:
             connection.execute("INSERT INTO public.decision_executions(user_id,execution_key,energy_score_id,algorithm_version,input_snapshot) VALUES (%s,%s,%s,'test-v1','{}')",(owner,uuid4(),score_id))
         command.check(cfg)
-        # A repeat execution fails before DDL, and leaves all committed rows intact.
-        with pytest.raises(psycopg.Error),connect_admin(target,autocommit=True) as connection:
-            connection.execute((BACKEND_ROOT / "review/upgrade_from_0002_energy.sql").read_text(encoding="utf-8"))
-        with connect_admin(target) as connection:
-            assert connection.execute("SELECT count(*) FROM public.energy_scores WHERE id=%s",(score_id,)).fetchone()[0] == 1
 

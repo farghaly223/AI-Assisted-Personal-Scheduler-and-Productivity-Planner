@@ -30,12 +30,12 @@ router = APIRouter(prefix="", tags=["Energy - Score"], responses=ERROR_RESPONSES
     response_model=EnergyScoreRead,
     status_code=200,
     summary="Calculate daily energy score",
-    description="Calculate daily energy score from sleep, workload, and recovery, idempotently persisting the result.",
+    description="Calculate daily energy score from sleep, workload, and recovery, appending a versioned score. Reuse an optional calculation_key to replay a result.",
 )
 def calculate_energy(payload: EnergyCalculateRequest, session: SessionDep):
     user_id = session.info["user_id"]
     data = service.calculate_energy_for_date(
-        session, user_id, payload.target_date, payload.timezone
+        session, user_id, payload.target_date, payload.timezone, calculation_key=payload.calculation_key
     )
     return EnergyScoreRead.model_validate(data)
 
@@ -195,8 +195,8 @@ def list_energy_revisions(
     "/data/erase",
     response_model=EnergyDataEraseResponse,
     status_code=200,
-    summary="Erase all caller energy data",
-    description="Requires exact confirmation literal DELETE_ENERGY_DATA. Atomically deletes caller rows across all 10 energy tables without touching tasks, events, profiles, or preferences.",
+    summary="Erase caller Energy records eligible for module erasure",
+    description="Requires exact confirmation literal DELETE_ENERGY_DATA. Deletes mutable Energy records immediately and schedules existing Energy scores for deletion after 30 days. Attention-owned focus sessions are retained.",
 )
 def erase_energy_data(payload: EnergyDataEraseRequest, session: SessionDep):
     user_id = session.info["user_id"]

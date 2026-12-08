@@ -8,7 +8,7 @@ from app.modules.scheduler.algorithms.availability_calculator import calculate_a
 from app.modules.scheduler.algorithms.busy_calculator import calculate_busy_blocks
 from app.modules.scheduler.algorithms.schedule_validator import PlannedItem, ValidationIssue, is_valid, validate_schedule
 from app.modules.scheduler.algorithms.task_allocator import TaskToSchedule, UnscheduledTask, allocate_tasks_to_slots
-from app.modules.scheduler.algorithms.time_intervals import Interval
+from app.modules.scheduler.algorithms.time_intervals import Interval, merge_intervals
 
 
 @dataclass(frozen=True)
@@ -80,8 +80,8 @@ def analyze_schedule(items, issues, unscheduled_count, flexible_total, free_befo
         scheduled_tasks=len({item.source_id for item in items if item.kind == "TASK"}),
         unscheduled_tasks=unscheduled_count,
         total_scheduled_minutes=sum(_minutes(item.start, item.end) for item in flexible_items),
-        available_minutes=sum(slot.minutes for slot in free_before),
-        unused_minutes=sum(slot.minutes for slot in free_after),
+        available_minutes=sum(slot.minutes for slot in merge_intervals(free_before)),
+        unused_minutes=sum(slot.minutes for slot in merge_intervals(free_after)),
         deadline_violations=sum(1 for issue in issues if issue.code == "DEADLINE_EXCEEDED"),
         conflicts_count=sum(1 for issue in issues if issue.code == "TIME_OVERLAP"),
         completion_ratio=round(flexible_scheduled / flexible_total, 4) if flexible_total else 1.0,
@@ -133,7 +133,7 @@ def build_schedule(*, windows, events, tasks, range_start: datetime, range_end: 
 
     planned = [PlannedItem(item.kind, item.source_id, item.start, item.end, item.deadline, item.is_fixed)
                for item in items]
-    issues = validate_schedule(planned, availability)
+    issues = validate_schedule(planned, availability, hard_availability=bool(windows))
     statistics = analyze_schedule(items, issues, len(allocation.unscheduled), len(flexible),
                                   free, allocation.remaining_slots)
     return ScheduleResult(range_start, range_end, items, allocation.unscheduled, issues,

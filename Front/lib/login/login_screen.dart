@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import '../register/register_screen.dart';
+import '../otp/otp_screen.dart';
 import '../services/auth_service.dart';
 import '../theme/app_theme.dart';
 
@@ -10,7 +11,10 @@ import '../theme/app_theme.dart';
 //  LoginScreen
 // ─────────────────────────────────────────────
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key});
+  const LoginScreen({super.key, this.authService, this.onAuthenticated});
+
+  final AuthService? authService;
+  final ValueChanged<AuthResult>? onAuthenticated;
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -20,7 +24,7 @@ class _LoginScreenState extends State<LoginScreen> {
   final _formKey = GlobalKey<FormState>();
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
-  final AuthService _authService = AuthService(
+  late final AuthService _authService = widget.authService ?? AuthService(
     baseUrl: 'http://10.0.2.2:8000/api/v1',
   );
 
@@ -79,11 +83,24 @@ class _LoginScreenState extends State<LoginScreen> {
       SnackBar(content: Text(result.message)),
     );
 
-    if (!result.success) {
+    if (result.hasSession) widget.onAuthenticated?.call(result);
+  }
+
+  void _resumeVerification() {
+    final email = _emailController.text.trim();
+    final error = _validateEmail(email);
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
       return;
     }
-
-    // Session tokens are available on result.accessToken and result.refreshToken
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => OtpScreen(
+        email: email,
+        authService: _authService,
+        onAuthenticated: widget.onAuthenticated,
+        skipInitialResendCooldown: true,
+      ),
+    ));
   }
 
   @override
@@ -315,7 +332,10 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
             ),
 
-            const SizedBox(height: 20),
+            TextButton(
+              onPressed: _isSubmitting ? null : _resumeVerification,
+              child: const Text('Verify email'),
+            ),
 
             // 'or' Divider (#D8DFEA)
             Row(
@@ -382,7 +402,10 @@ class _LoginScreenState extends State<LoginScreen> {
                         onTap: () {
                           Navigator.of(context).push(
                             MaterialPageRoute(
-                              builder: (_) => const RegisterScreen(),
+                              builder: (_) => RegisterScreen(
+                                authService: _authService,
+                                onAuthenticated: widget.onAuthenticated,
+                              ),
                             ),
                           );
                         },

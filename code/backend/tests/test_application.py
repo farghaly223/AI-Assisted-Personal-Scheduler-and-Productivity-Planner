@@ -1,4 +1,8 @@
+from datetime import date, datetime, timedelta, timezone
+from uuid import uuid4
+
 import pytest
+import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
 from app.core.config import ConfigurationError, Settings
@@ -16,6 +20,76 @@ def test_liveness_docs_and_missing_database_readiness():
 def test_ready_endpoint_uses_restricted_database(database):
     with TestClient(create_app(settings=Settings(), database=database.runtime)) as client:
         assert client.get("/api/v1/health/ready").json() == {"status": "ready"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("day,next_midnight", [
+    (date(2026, 3, 8), datetime(2026, 3, 9, 4, tzinfo=timezone.utc)),
+    (date(2026, 11, 1), datetime(2026, 11, 2, 5, tzinfo=timezone.utc)),
+])
+def test_attention_calculates_within_the_actual_local_day(database, users, signer, day, next_midnight):
+    from app.modules.attention.focus import FocusSession
+
+    owner = users[0]
+    before_midnight = next_midnight - timedelta(minutes=15)
+    after_midnight = next_midnight + timedelta(minutes=15)
+    with database.admin.begin() as connection:
+        for start, minutes in ((before_midnight, 10), (after_midnight, 30)):
+            connection.execute(sa.insert(FocusSession).values(
+                user_id=owner, start_time=start, end_time=start + timedelta(minutes=minutes),
+                duration_minutes=minutes, status="COMPLETED",
+            ))
+    app = create_app(settings=Settings(modules=("app.modules.attention",)), database=database.runtime, verifier=signer.verifier)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/attention/calculate",
+                               headers={"Authorization": f"Bearer {signer.token(owner)}"}, json={
+                                   "target_date": day.isoformat(), "timezone": "America/New_York",
+                                   "calculation_key": str(uuid4()),
+                               })
+    assert response.status_code == 201
+    assert response.json()["average_focus_duration"] == 10
+
+
+@pytest.mark.integration
+def test_distraction_uses_offset_timestamps_and_explicit_owner_review(database, users, signer):
+    from app.modules.attention.focus import FocusSession
+    from app.modules.attention.models import DistractionEvent
+
+    owner, other = users
+    start = datetime(2026, 11, 20, 9, tzinfo=timezone.utc)
+    with database.admin.begin() as connection:
+        focus_id = connection.scalar(sa.insert(FocusSession).values(
+            user_id=owner, start_time=start, end_time=start + timedelta(minutes=30),
+            duration_minutes=30, status="COMPLETED",
+        ).returning(FocusSession.id))
+    app = create_app(settings=Settings(modules=("app.modules.attention",)), database=database.runtime, verifier=signer.verifier)
+    path = "/api/v1/attention/distractions"
+    payload = {
+        "focus_session_id": str(focus_id), "client_key": str(uuid4()),
+        "start_at": "2026-11-20T11:05:00+02:00", "end_at": "2026-11-20T09:06:00Z",
+    }
+    headers = {"Authorization": f"Bearer {signer.token(owner)}"}
+    other_headers = {"Authorization": f"Bearer {signer.token(other)}"}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        invalid = client.post(path, headers=headers, json=payload | {"start_at": "2026-11-20T09:05:00"})
+        assert invalid.status_code == 422
+        created = client.post(path, headers=headers, json=payload)
+        assert created.status_code == 201
+        event = created.json()
+        assert event["status"] == "PROBABLE"
+        review_path = f"{path}/{event['id']}"
+        assert client.patch(review_path, headers=other_headers, json={"status": "CONFIRMED"}).status_code == 404
+        reviewed = client.patch(review_path, headers=headers, json={"status": "IGNORED"})
+        assert reviewed.status_code == 200
+        assert reviewed.json()["status"] == "IGNORED"
+        replay = client.post(path, headers=headers, json=payload)
+        assert replay.status_code == 201 and replay.json() == reviewed.json()
+
+    with database.admin.connect() as connection:
+        row = connection.execute(sa.select(DistractionEvent.start_at, DistractionEvent.reviewed_at)
+                                 .where(DistractionEvent.id == event["id"])).one()
+        assert row.start_at == start + timedelta(minutes=5)
+        assert row.reviewed_at is not None
 
 
 @pytest.mark.parametrize("settings", [

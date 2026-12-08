@@ -95,6 +95,18 @@ def test_availability_endpoint_subtracts_commitments(api):
     assert data["total_available_minutes"] == 300
 
 
+def test_availability_totals_count_overlapping_minutes_once(api):
+    for start, end in (("09:00:00", "12:00:00"), ("10:00:00", "13:00:00")):
+        post(api, BASE + "/availability-windows", {
+            "weekday": 0, "start_time": start, "end_time": end, "timezone": "UTC",
+        })
+    result = get(api, BASE + "/availability", params=window_range())
+    assert result["total_available_minutes"] == 240
+    preview = post(api, BASE + "/generate/preview", window_range(), expect=200)
+    assert preview["statistics"]["available_minutes"] == 240
+    assert preview["statistics"]["unused_minutes"] == 240
+
+
 def test_preview_builds_a_schedule_and_saves_nothing(api):
     seed(api)
     preview = post(api, BASE + "/generate/preview", window_range(), expect=200)
@@ -241,6 +253,23 @@ def test_validate_checks_proposals_against_real_commitments(api):
     found = {(i["item_index"], i["code"]) for i in bad["issues"]}
     assert bad["is_valid"] is False
     assert (0, "OVERLAPS_COMMITMENT") in found and (1, "FIXED_TASK_MOVED") in found
+
+
+def test_validate_rejects_a_placement_outside_a_hard_window(api):
+    post(api, BASE + "/availability-windows", {
+        "weekday": 0, "start_time": "09:00:00", "end_time": "12:00:00", "timezone": "UTC",
+    })
+    task = post(api, "/api/v1/tasks", task_body("Hard availability", 60))
+    invalid = post(api, BASE + "/validate", {"items": [{
+        "kind": "TASK", "task_id": task["task_id"], "start_at": z(at(13)), "end_at": z(at(14)),
+    }]}, expect=200)
+    assert invalid["is_valid"] is False
+    assert [(issue["severity"], issue["code"]) for issue in invalid["issues"]] == [
+        ("ERROR", "OUTSIDE_AVAILABILITY"),
+    ]
+    post(api, BASE + "/generate", window_range())
+    item_id = get(api, BASE + "/current")["items"][0]["id"]
+    call(api, "PATCH", BASE + f"/items/{item_id}", {"start_at": z(at(13)), "explanation": "Move outside window"}, expect=409)
 
 
 def test_availability_windows_crud_and_validation(api):

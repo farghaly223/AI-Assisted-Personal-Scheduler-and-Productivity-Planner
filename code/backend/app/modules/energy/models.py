@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TIME, TIMESTAMP, UUID a
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.base import Base, owner_fk
+from app.modules.attention.focus import FocusSession  # Compatibility reexport; one entity.
 
 
 class SleepSchedule(Base):
@@ -30,6 +31,7 @@ class SleepSchedule(Base):
             name="ck_sleep_schedules_timezone_nonblank",
         ),
         sa.Index("ix_sleep_schedules_user_id", "user_id"),
+        sa.CheckConstraint("public.dayli_valid_repeat_days(repeat_days)", name="ck_sleep_schedules_days_unique"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -83,7 +85,7 @@ class SleepSession(Base):
             name="ck_sleep_sessions_duration_rounded_minutes",
         ),
         sa.CheckConstraint(
-            "status IN ('pending_confirmation', 'confirmed', 'rejected')",
+            "status IN ('pending_confirmation', 'confirmed', 'corrected', 'rejected')",
             name="ck_sleep_sessions_status",
         ),
         sa.CheckConstraint(
@@ -112,6 +114,11 @@ class SleepSession(Base):
             "status",
             postgresql_where=sa.text("status = 'pending_confirmation'"),
         ),
+        sa.CheckConstraint("isfinite(sleep_date)", name="ck_sleep_sessions_date_finite"),
+        sa.CheckConstraint("(confirmed_start_at IS NULL AND confirmed_end_at IS NULL) OR (confirmed_start_at IS NOT NULL AND confirmed_end_at IS NOT NULL AND isfinite(confirmed_start_at) AND isfinite(confirmed_end_at) AND confirmed_end_at > confirmed_start_at)", name="ck_sleep_sessions_confirmed_interval"),
+        sa.CheckConstraint("(status='pending_confirmation' AND confirmed_start_at IS NULL AND confirmed_end_at IS NULL AND confirmed_at IS NULL) OR (status IN ('confirmed','corrected') AND confirmed_start_at IS NOT NULL AND confirmed_end_at IS NOT NULL AND confirmed_at IS NOT NULL AND isfinite(confirmed_at)) OR status='rejected'", name="ck_sleep_sessions_confirmation"),
+        sa.CheckConstraint("confirmation_method IS NULL OR confirmation_method IN ('USER_ACCEPTED','USER_CORRECTED','MANUAL','LEGACY')", name="ck_sleep_sessions_confirmation_method"),
+        sa.Index("ix_sleep_sessions_batch", "batch_id"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -128,9 +135,14 @@ class SleepSession(Base):
     source: Mapped[str] = mapped_column(
         sa.String(20), nullable=False, server_default=sa.text("'android_usage'")
     )
-    confidence: Mapped[float] = mapped_column(
-        sa.Float, nullable=False, server_default=sa.text("1.0")
-    )
+    confidence: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
+    confirmed_start_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    confirmed_end_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    confirmed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    confirmed_timezone: Mapped[str | None] = mapped_column(sa.String(100))
+    confirmation_method: Mapped[str | None] = mapped_column(sa.String(20))
+    detection_version: Mapped[str | None] = mapped_column(sa.String(100))
+    batch_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), sa.ForeignKey("public.usage_sync_batches.id", name="fk_sleep_sessions_batch", ondelete="SET NULL", onupdate="RESTRICT"))
     status: Mapped[str] = mapped_column(
         sa.String(30), nullable=False, server_default=sa.text("'pending_confirmation'")
     )
@@ -156,7 +168,7 @@ class SleepUsageSignal(Base):
             ondelete="CASCADE",
             onupdate="RESTRICT",
         ),
-        sa.UniqueConstraint("user_id", "event_type", "event_timestamp", name="uq_sleep_usage_signals_user_event"),
+        sa.UniqueConstraint("user_id", "device_id", "client_event_id", name="uq_sleep_usage_signals_client"),
         sa.CheckConstraint(
             "event_type = btrim(event_type) AND event_type ~ '[^[:space:]]'",
             name="ck_sleep_usage_signals_type_nonblank",
@@ -164,6 +176,9 @@ class SleepUsageSignal(Base):
         sa.CheckConstraint("isfinite(event_timestamp)", name="ck_sleep_usage_signals_timestamp_finite"),
         sa.Index("ix_sleep_usage_signals_user_time", "user_id", "event_timestamp"),
         sa.Index("ix_sleep_usage_signals_session", "session_id"),
+        sa.Index("ix_sleep_usage_signals_batch", "batch_id"),
+        sa.Index("ix_sleep_usage_signals_expiry", "expires_at"),
+        sa.CheckConstraint("isfinite(expires_at) AND expires_at >= created_at AND expires_at <= created_at + INTERVAL '7 days'", name="ck_sleep_usage_signals_expiry"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -175,6 +190,10 @@ class SleepUsageSignal(Base):
     )
     event_type: Mapped[str] = mapped_column(sa.String(50), nullable=False)
     event_timestamp: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    client_event_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    batch_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), sa.ForeignKey("public.usage_sync_batches.id", name="fk_sleep_usage_signals_batch", ondelete="SET NULL", onupdate="RESTRICT"))
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=sa.text("now() + INTERVAL '7 days'"))
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=sa.text("now()")
     )
@@ -264,53 +283,6 @@ class RecoveryStrategy(Base):
     )
 
 
-class FocusSession(Base):
-    __tablename__ = "focus_sessions"
-    __table_args__ = (
-        sa.PrimaryKeyConstraint("id", name="pk_focus_sessions"),
-        sa.CheckConstraint(
-            "status IN ('IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'ABANDONED')",
-            name="ck_focus_sessions_status",
-        ),
-        sa.CheckConstraint(
-            "(status = 'IN_PROGRESS' AND end_time IS NULL) OR "
-            "(status <> 'IN_PROGRESS' AND end_time IS NOT NULL AND isfinite(start_time) AND isfinite(end_time) AND end_time > start_time)",
-            name="ck_focus_sessions_times",
-        ),
-        sa.CheckConstraint(
-            "duration_minutes IS NULL OR duration_minutes > 0",
-            name="ck_focus_sessions_duration",
-        ),
-        sa.Index(
-            "uq_focus_sessions_user_in_progress",
-            "user_id",
-            unique=True,
-            postgresql_where=sa.text("status = 'IN_PROGRESS'"),
-        ),
-        sa.Index("ix_focus_sessions_user_start", "user_id", "start_time"),
-    )
-
-    id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True), primary_key=True, server_default=sa.text("gen_random_uuid()")
-    )
-    user_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True), owner_fk("fk_focus_sessions_profile"), nullable=False
-    )
-    start_time: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    end_time: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
-    duration_minutes: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
-    status: Mapped[str] = mapped_column(
-        sa.String(20), nullable=False, server_default=sa.text("'IN_PROGRESS'")
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=sa.text("now()")
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True),
-        nullable=False,
-        server_default=sa.text("now()"),
-        server_onupdate=sa.FetchedValue(),
-    )
 
 
 class RecoveryPeriod(Base):
@@ -335,6 +307,13 @@ class RecoveryPeriod(Base):
             name="ck_recovery_periods_type",
         ),
         sa.Index("ix_recovery_periods_user_start", "user_id", "start_time"),
+        sa.UniqueConstraint("user_id", "client_key", name="uq_recovery_periods_client"),
+        sa.CheckConstraint("(planned_start_at IS NULL AND planned_end_at IS NULL) OR (planned_start_at IS NOT NULL AND planned_end_at IS NOT NULL AND isfinite(planned_start_at) AND isfinite(planned_end_at) AND planned_end_at > planned_start_at)", name="ck_recovery_periods_planned"),
+        sa.CheckConstraint("(observed_start_at IS NULL AND observed_end_at IS NULL) OR (observed_start_at IS NOT NULL AND observed_end_at IS NOT NULL AND isfinite(observed_start_at) AND isfinite(observed_end_at) AND observed_end_at > observed_start_at)", name="ck_recovery_periods_observed"),
+        sa.CheckConstraint("(status='TAKEN' AND observed_start_at IS NOT NULL AND observed_end_at IS NOT NULL) OR (status IN ('PLANNED','MISSED') AND observed_start_at IS NULL AND observed_end_at IS NULL AND (planned_start_at IS NOT NULL OR schedule_item_id IS NOT NULL))", name="ck_recovery_periods_status"),
+        sa.Index("ix_recovery_periods_focus", "focus_session_id"),
+        sa.Index("ix_recovery_periods_strategy", "strategy_id"),
+        sa.Index("ix_recovery_periods_item", "schedule_item_id"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -346,6 +325,15 @@ class RecoveryPeriod(Base):
     start_time: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     end_time: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     duration_minutes: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    planned_start_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    planned_end_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    observed_start_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    observed_end_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    status: Mapped[str] = mapped_column(sa.String(7), server_default=sa.text("'TAKEN'"))
+    focus_session_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), sa.ForeignKey("public.focus_sessions.id", name="fk_recovery_periods_focus", ondelete="SET NULL", onupdate="RESTRICT"))
+    strategy_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), sa.ForeignKey("public.recovery_strategies.id", name="fk_recovery_periods_strategy", ondelete="SET NULL", onupdate="RESTRICT"))
+    schedule_item_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), sa.ForeignKey("public.schedule_items.id", name="fk_recovery_periods_item", ondelete="NO ACTION", onupdate="RESTRICT", deferrable=True, initially="DEFERRED"))
+    client_key: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
     source: Mapped[str] = mapped_column(
         sa.String(20), nullable=False, server_default=sa.text("'FOCUS_TIMER'")
     )
@@ -367,7 +355,7 @@ class EnergyScore(Base):
     __tablename__ = "energy_scores"
     __table_args__ = (
         sa.PrimaryKeyConstraint("id", name="pk_energy_scores"),
-        sa.UniqueConstraint("user_id", "target_date", name="uq_energy_scores_user_target_date"),
+        sa.UniqueConstraint("user_id", "calculation_key", name="uq_energy_scores_calculation"),
         sa.CheckConstraint(
             "status IN ('ok', 'insufficient_data')",
             name="ck_energy_scores_status",
@@ -419,6 +407,12 @@ class EnergyScore(Base):
         ),
         sa.Index("ix_energy_scores_user_calculated", "user_id", "calculated_at"),
         sa.Index("ix_energy_scores_user_date", "user_id", "target_date"),
+        sa.Index("ix_energy_scores_sleep", "sleep_session_id"),
+        sa.Index("ix_energy_scores_history", "user_id", "target_date", "calculated_at", "id"),
+        sa.Index("ix_energy_scores_erase_after", "erase_after", "id", postgresql_where=sa.text("erase_after IS NOT NULL")),
+        sa.CheckConstraint("isfinite(target_date) AND input_schema_version > 0 AND calculation_version ~ '[^[:space:]]'", name="ck_energy_scores_version"),
+        sa.CheckConstraint("jsonb_typeof(input_snapshot)='object' AND octet_length(input_snapshot::text)<=65536", name="ck_energy_scores_snapshot"),
+        sa.CheckConstraint("calculation_version='legacy_unversioned' OR (timezone IS NOT NULL AND explanation IS NOT NULL AND explanation ~ '[^[:space:]]')", name="ck_energy_scores_provenance"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -433,7 +427,15 @@ class EnergyScore(Base):
     )
     score: Mapped[Decimal | None] = mapped_column(sa.Numeric(5, 2), nullable=True)
     energy_level: Mapped[str | None] = mapped_column(sa.String(10), nullable=True)
-    confidence: Mapped[float] = mapped_column(sa.Float, nullable=False)
+    confidence: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
+    sleep_session_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), sa.ForeignKey("public.sleep_sessions.id", name="fk_energy_scores_sleep", ondelete="SET NULL", onupdate="RESTRICT"))
+    timezone: Mapped[str | None] = mapped_column(sa.String(100))
+    calculation_key: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    calculation_version: Mapped[str] = mapped_column(sa.String(100))
+    erase_after: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    input_schema_version: Mapped[int] = mapped_column(sa.SmallInteger, server_default=sa.text("1"))
+    input_snapshot: Mapped[dict] = mapped_column(JSONB)
+    explanation: Mapped[str | None] = mapped_column(sa.String(4000))
     sleep_duration_minutes: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     sleep_quality_score: Mapped[Decimal | None] = mapped_column(sa.Numeric(5, 2), nullable=True)
     sleep_quality_rating: Mapped[int | None] = mapped_column(sa.SmallInteger, nullable=True)

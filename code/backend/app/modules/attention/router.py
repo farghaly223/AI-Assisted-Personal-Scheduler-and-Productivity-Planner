@@ -15,6 +15,7 @@ from app.modules.attention.schemas import (
     AttentionScoreRead,
     DistractionCreate,
     DistractionRead,
+    DistractionReview,
     FocusRecommendation,
     FocusSessionEnd,
     FocusSessionRead,
@@ -52,10 +53,20 @@ def end_session(session_id: UUID, payload: FocusSessionEnd, session: SessionDep)
     "/distractions",
     response_model=DistractionRead,
     status_code=201,
-    summary="Log a distraction event during a focus session",
+    summary="Log an inferred distraction during a focus session",
 )
 def log_distraction(payload: DistractionCreate, session: SessionDep):
     return DistractionRead.model_validate(service.log_distraction_event(session, payload))
+
+
+@router.patch(
+    "/distractions/{distraction_id}",
+    response_model=DistractionRead,
+    summary="Confirm or ignore an own distraction event",
+    description="Requires bearer token. Records an explicit review while preserving detection evidence.",
+)
+def review_distraction(distraction_id: UUID, payload: DistractionReview, session: SessionDep):
+    return DistractionRead.model_validate(service.review_distraction_event(session, distraction_id, payload))
 
 
 @router.post(

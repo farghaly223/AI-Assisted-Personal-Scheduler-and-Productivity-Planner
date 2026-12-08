@@ -51,7 +51,7 @@ def list_sleep_sessions(
     session: SessionDep,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0, le=1000000),
-    status: Literal["pending_confirmation", "confirmed", "rejected"] | None = None,
+    status: Literal["pending_confirmation", "confirmed", "corrected", "rejected"] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
 ):

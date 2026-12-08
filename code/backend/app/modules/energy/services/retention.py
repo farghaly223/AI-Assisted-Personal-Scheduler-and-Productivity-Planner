@@ -91,7 +91,7 @@ def purge_sleep_usage_signals(
                 SleepUsageSignal.event_timestamp < signal_cutoff,
                 sa.and_(
                     SleepSession.user_id == user_id,
-                    SleepSession.status.in_(("confirmed", "rejected")),
+                    SleepSession.status.in_(("confirmed", "corrected", "rejected")),
                     SleepSession.updated_at < session_cutoff,
                 ),
             ),

@@ -142,7 +142,7 @@ def test_workload_load_ratio_cap_and_levels():
 @pytest.mark.parametrize("invalid_task", [
     {"duration_minutes": 0, "priority": 3},
     {"duration_minutes": -10, "priority": 3},
-    {"duration_minutes": 1441, "priority": 3},
+    {"duration_minutes": 2**31, "priority": 3},
     {"duration_minutes": True, "priority": 3},
     {"duration_minutes": 60.5, "priority": 3},
     {"duration_minutes": 60, "priority": 0},

@@ -413,13 +413,12 @@ def test_dst_transition_days_in_africa_cairo(database, test_users):
     user1, _ = test_users
     # 1. Spring-forward nonexistent local time in Cairo:
     # On 2026-04-24 midnight (00:00) does not exist; clocks jump from 00:00 to 01:00.
-    # An event scheduled at 00:30 on Friday 2026-04-24 in Africa/Cairo:
-    # fold=0 shifts forward to 01:30 local (+03:00) -> 2026-04-23 22:30:00 UTC.
+    # An event scheduled at 00:30 has no valid start on that local date.
     cairo_day_start, cairo_day_end = get_local_day_bounds(date(2026, 4, 24), "Africa/Cairo")
 
     # 2. Autumn fall-back ambiguous local time in Cairo:
     # On Thursday night 2026-10-29 / Friday morning 2026-10-30, clocks turn back 1 hour from 00:00 to 23:00.
-    # 23:30 occurs twice. fold=0 selects the first transition occurrence (+03:00) -> 2026-10-29 20:30:00 UTC.
+    # 23:30 occurs twice and has no unique UTC start.
     autumn_start, autumn_end = get_local_day_bounds(date(2026, 10, 29), "Africa/Cairo")
 
     with Session(database.admin) as session:
@@ -454,19 +453,34 @@ def test_dst_transition_days_in_africa_cairo(database, test_users):
         session.add_all([ev_spring, ev_autumn])
         session.commit()
 
-        # Spring expansion does not crash and shifts forward deterministically
         spring_intervals = load_event_intervals(
             session, user1, cairo_day_start, cairo_day_end, target_date=date(2026, 4, 24)
         )
-        assert len(spring_intervals) == 1
-        assert spring_intervals[0][0] == datetime(2026, 4, 23, 22, 30, tzinfo=timezone.utc)
+        assert spring_intervals == []
 
-        # Autumn expansion picks first occurrence with fold=0
         autumn_intervals = load_event_intervals(
             session, user1, autumn_start, autumn_end, target_date=date(2026, 10, 29)
         )
-        assert len(autumn_intervals) == 1
-        assert autumn_intervals[0][0] == datetime(2026, 10, 29, 20, 30, tzinfo=timezone.utc)
+        assert autumn_intervals == []
+
+
+@pytest.mark.parametrize("transition,first_hour", [(date(2026, 3, 8), 2), (date(2026, 11, 1), 1)])
+def test_workload_skips_weekly_occurrences_with_invalid_local_endpoints(database, test_users, transition, first_hour):
+    from app.modules.scheduler.algorithms.busy_calculator import expand_events
+
+    owner, _ = test_users
+    zone = "America/New_York"
+    start, end = get_local_day_bounds(transition, zone)
+    with Session(database.admin) as session:
+        event = Event(
+            user_id=owner, title="Weekly commitment", category="STUDY", recurrence_type="WEEKLY",
+            recurrence_first_date=transition - timedelta(days=7), recurrence_start_time=time(first_hour, 30),
+            recurrence_end_time=time(4), recurrence_end_day_offset=0, recurrence_timezone=zone,
+        )
+        session.add(event)
+        session.flush()
+        assert expand_events([event], start, end) == []
+        assert load_event_intervals(session, owner, start, end, target_date=transition) == []
 
 
 def test_cross_user_isolation_tasks_and_events(database, test_users):

@@ -22,6 +22,7 @@ from app.modules.attention.schemas import (
     AttentionTrend,
     DetectedPattern,
     DistractionCreate,
+    DistractionReview,
     FocusRecommendation,
     FocusSessionEnd,
     FocusSessionStart,
@@ -282,12 +283,26 @@ def log_distraction_event(session: Session, payload: DistractionCreate) -> Distr
         detection_source=payload.detection_source,
         detector_version=payload.detector_version,
         confidence=Decimal(str(payload.confidence)) if payload.confidence is not None else None,
-        status="CONFIRMED",
-        reviewed_at=datetime.now(UTC),
         client_key=payload.client_key,
     )
     session.add(row)
     session.flush()
+    return row
+
+
+def review_distraction_event(session: Session, distraction_id: UUID, payload: DistractionReview) -> DistractionEvent:
+    row = session.scalar(
+        sa.select(DistractionEvent).where(
+            DistractionEvent.id == distraction_id,
+            DistractionEvent.user_id == session.info["user_id"],
+        ).with_for_update()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Distraction event not found.")
+    if row.status != payload.status:
+        row.status = payload.status
+        row.reviewed_at = datetime.now(UTC)
+        session.flush()
     return row
 
 
@@ -305,7 +320,7 @@ def calculate_and_store_attention(session: Session, payload: AttentionCalculateR
 
     tz = ZoneInfo(payload.timezone)
     day_start = datetime.combine(payload.target_date, time.min, tzinfo=tz).astimezone(UTC)
-    day_end = day_start + timedelta(days=1)
+    day_end = datetime.combine(payload.target_date + timedelta(days=1), time.min, tzinfo=tz).astimezone(UTC)
 
     sessions = list(
         session.scalars(

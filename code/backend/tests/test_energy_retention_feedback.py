@@ -3,12 +3,14 @@
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
+from app.modules.attention.models import DistractionEvent
+from app.modules.decision.models import DecisionExecution
 from app.modules.energy.algorithms.energy.config import ALGORITHM_VERSION
 from app.modules.energy.models import (
     EnergyFeedback,
@@ -57,6 +59,10 @@ def isolated_users(database):
     return user1, user2
 
 
+def stored_signal(**values):
+    return SleepUsageSignal(device_id=values["user_id"], client_event_id=uuid4(), **values)
+
+
 def _seed_all_user_data(session: Session, user_id, day_offset: int = 0) -> None:
     target_d = date(2026, 11, 20) + timedelta(days=day_offset)
     start_dt = datetime(2026, 11, 19, 23, 0, tzinfo=timezone.utc) + timedelta(days=day_offset)
@@ -81,19 +87,24 @@ def _seed_all_user_data(session: Session, user_id, day_offset: int = 0) -> None:
         source="android_usage",
         confidence=0.85,
         status="confirmed",
+        detection_version="fixture-detector",
+        confirmed_start_at=start_dt,
+        confirmed_end_at=end_dt,
+        confirmed_at=end_dt,
+        confirmation_method="USER_ACCEPTED",
     )
     session.add(sleep_sess)
     session.flush()
 
     session.add(SleepQualityRating(user_id=user_id, session_id=sleep_sess.id, rating=4))
     session.add_all([
-        SleepUsageSignal(
+        stored_signal(
             user_id=user_id,
             session_id=sleep_sess.id,
             event_type="SCREEN_NON_INTERACTIVE",
             event_timestamp=start_dt,
         ),
-        SleepUsageSignal(
+        stored_signal(
             user_id=user_id,
             session_id=None,
             event_type="SCREEN_INTERACTIVE",
@@ -101,15 +112,18 @@ def _seed_all_user_data(session: Session, user_id, day_offset: int = 0) -> None:
         ),
     ])
     session.add(RecoveryStrategy(user_id=user_id, strategy_type="POMODORO"))
-    session.add(
-        FocusSession(
-            user_id=user_id,
-            start_time=end_dt + timedelta(hours=1),
-            end_time=end_dt + timedelta(hours=1, minutes=25),
-            duration_minutes=25,
-            status="COMPLETED",
-        )
+    focus = FocusSession(
+        user_id=user_id, start_time=end_dt + timedelta(hours=1),
+        end_time=end_dt + timedelta(hours=1, minutes=25), duration_minutes=25, status="COMPLETED",
     )
+    session.add(focus)
+    session.flush()
+    session.add(DistractionEvent(
+        user_id=user_id, focus_session_id=focus.id,
+        start_at=focus.start_time + timedelta(minutes=5),
+        end_at=focus.start_time + timedelta(minutes=6),
+        detection_source="fixture", detector_version="v1", client_key=uuid4(),
+    ))
     session.add(
         RecoveryPeriod(
             user_id=user_id,
@@ -124,6 +138,13 @@ def _seed_all_user_data(session: Session, user_id, day_offset: int = 0) -> None:
         EnergyScore(
             user_id=user_id,
             target_date=target_d,
+            timezone="UTC",
+            calculation_key=uuid4(),
+            calculation_version=ALGORITHM_VERSION,
+            input_snapshot={"fixture": True},
+            explanation="Synthetic retained score",
+            sleep_session_id=sleep_sess.id,
+            sleep_duration_minutes=480,
             status="ok",
             score=Decimal("85.00"),
             energy_level="HIGH",
@@ -181,7 +202,7 @@ def _seed_all_user_data(session: Session, user_id, day_offset: int = 0) -> None:
 # --- 1. Data Erase Tests ---
 
 
-def test_erase_all_ten_tables_preserves_non_energy_and_other_users_idempotent(energy_api, database, isolated_users):
+def test_erase_preserves_history_shared_focus_and_other_users(energy_api, database, isolated_users):
     user1, user2 = isolated_users
     u1_headers = {"Authorization": "Bearer " + energy_api.signer.token(user1)}
 
@@ -189,6 +210,7 @@ def test_erase_all_ten_tables_preserves_non_energy_and_other_users_idempotent(en
         _seed_all_user_data(session, user1, day_offset=0)
         _seed_all_user_data(session, user2, day_offset=1)
         session.commit()
+        before_erase = session.scalar(sa.select(sa.func.clock_timestamp()))
 
     res = energy_api.client.post(
         "/api/v1/energy/data/erase",
@@ -199,16 +221,17 @@ def test_erase_all_ten_tables_preserves_non_energy_and_other_users_idempotent(en
     expected_counts = {
         "energy_feedback": 1,
         "energy_score_revisions": 1,
-        "energy_scores": 1,
+        "energy_scores": 0,
         "recovery_periods": 1,
-        "focus_sessions": 1,
+        "focus_sessions": 0,
         "recovery_strategies": 1,
         "sleep_quality_ratings": 1,
         "sleep_usage_signals": 2,
         "sleep_sessions": 1,
         "sleep_schedules": 1,
     }
-    assert res.json() == {"deleted": expected_counts}
+    retained = ["energy_scores", "focus_sessions"]
+    assert res.json() == {"deleted": expected_counts, "retained": retained}
 
     models = (
         EnergyFeedback,
@@ -223,9 +246,17 @@ def test_erase_all_ten_tables_preserves_non_energy_and_other_users_idempotent(en
         SleepSchedule,
     )
     with Session(database.admin) as session:
-        # User 1 energy tables all emptied
-        for model in models:
-            assert session.scalar(sa.select(sa.func.count()).select_from(model).where(model.user_id == user1)) == 0
+        # Energy-only data is erased and shared or immutable records survive.
+        for model in (*models, DistractionEvent):
+            expected = int(model in (FocusSession, EnergyScore, DistractionEvent))
+            assert session.scalar(sa.select(sa.func.count()).select_from(model).where(model.user_id == user1)) == expected
+        score = session.scalar(sa.select(EnergyScore).where(EnergyScore.user_id == user1))
+        assert score.score == Decimal("85.00") and score.input_snapshot["fixture"]
+        assert score.sleep_session_id is None
+        first_deadline = score.erase_after
+        after_erase = session.scalar(sa.select(sa.func.clock_timestamp()))
+        assert before_erase + timedelta(days=30) <= first_deadline <= after_erase + timedelta(days=30)
+        assert session.scalar(sa.select(EnergyScore.erase_after).where(EnergyScore.user_id == user2)) is None
 
         # User 1 tasks, events, profile, and user_preferences survive untouched
         assert session.scalar(sa.select(sa.func.count()).select_from(Task).where(Task.user_id == user1)) == 1
@@ -234,20 +265,85 @@ def test_erase_all_ten_tables_preserves_non_energy_and_other_users_idempotent(en
         assert session.scalar(sa.select(sa.func.count()).select_from(UserPreferences).where(UserPreferences.user_id == user1)) == 1
 
         # User 2 energy and scheduler data completely untouched
-        for model in models:
+        for model in (*models, DistractionEvent):
             expected_u2 = 2 if model is SleepUsageSignal else 1
             assert session.scalar(sa.select(sa.func.count()).select_from(model).where(model.user_id == user2)) == expected_u2
         assert session.scalar(sa.select(sa.func.count()).select_from(Task).where(Task.user_id == user2)) == 1
         assert session.scalar(sa.select(sa.func.count()).select_from(Event).where(Event.user_id == user2)) == 1
 
-    # Idempotent second call returns zero counts for all 10 tables
+    # Scores calculated after the erasure keep their own lifecycle.
+    latest = energy_api.client.post(
+        "/api/v1/energy/calculate",
+        headers=u1_headers,
+        json={"target_date": datetime.now(timezone.utc).date().isoformat(), "timezone": "UTC"},
+    )
+    assert latest.status_code == 200
+    with Session(database.admin) as session:
+        assert session.get(EnergyScore, UUID(latest.json()["id"])).erase_after is None
+
+    # Repeating erasure leaves the first deadline intact and schedules the new score.
     res2 = energy_api.client.post(
         "/api/v1/energy/data/erase",
         headers=u1_headers,
         json={"confirm": "DELETE_ENERGY_DATA"},
     )
     assert res2.status_code == 200
-    assert res2.json() == {"deleted": {k: 0 for k in expected_counts}}
+    assert res2.json() == {"deleted": {k: 0 for k in expected_counts}, "retained": retained}
+    with Session(database.admin) as session:
+        deadlines = list(session.scalars(sa.select(EnergyScore.erase_after).where(EnergyScore.user_id == user1)))
+        assert len(deadlines) == 2
+        assert min(deadlines) == first_deadline < max(deadlines)
+
+
+def test_score_purge_only_deletes_due_rows_and_preserves_decision_history(database, signer, isolated_users):
+    owner, other = isolated_users
+    scores = EnergyScore.__table__
+    decisions = DecisionExecution.__table__
+    purge = sa.text("SELECT public.dayli_purge_erased_energy_scores()")
+    with database.admin.begin() as connection:
+        now = connection.scalar(sa.select(sa.func.now()))
+        due, future, active = connection.scalars(scores.insert().returning(scores.c.id), [
+            dict(user_id=user_id, target_date=now.date(), timezone="UTC", status="insufficient_data",
+                 calculation_key=uuid4(), calculation_version="fixture-v1", input_snapshot={"fixture": True},
+                 explanation="Synthetic measurement", erase_after=deadline)
+            for user_id, deadline in ((owner, now), (owner, now + timedelta(days=1)), (other, None))
+        ])
+        decision_id = connection.scalar(decisions.insert().values(
+            user_id=owner, execution_key=uuid4(), energy_score_id=due,
+            algorithm_version="fixture-v1", input_snapshot={},
+        ).returning(decisions.c.id))
+        connection.execute(decisions.update().where(decisions.c.id == decision_id).values(
+            status="SUCCEEDED", finished_at=now, explanation="Synthetic decision",
+        ))
+        decision_before = connection.execute(sa.select(decisions).where(decisions.c.id == decision_id)).mappings().one()
+
+    with pytest.raises(sa.exc.IntegrityError) as protected:
+        with database.runtime.user_session(signer.token(owner), signer.verifier) as session:
+            session.execute(scores.delete().where(scores.c.id == due))
+    assert protected.value.orig.diag.constraint_name == "dayli_immutable_history"
+
+    with database.admin.begin() as connection:
+        assert connection.scalar(purge) == 1
+        assert connection.scalar(purge) == 0
+        assert set(connection.scalars(sa.select(scores.c.id).where(scores.c.id.in_([due, future, active])))) == {future, active}
+        decision_after = connection.execute(sa.select(decisions).where(decisions.c.id == decision_id)).mappings().one()
+        assert decision_after["energy_score_id"] is None
+        assert decision_after["input_snapshot"] == decision_before["input_snapshot"]
+
+    with pytest.raises(sa.exc.DBAPIError) as denied:
+        with database.runtime.user_session(signer.token(owner), signer.verifier) as session:
+            session.execute(purge)
+    assert denied.value.orig.sqlstate == "42501"
+
+    with pytest.raises(sa.exc.IntegrityError) as protected:
+        with database.runtime.user_session(signer.token(owner), signer.verifier) as session:
+            session.execute(scores.update().where(scores.c.id == future).values(erase_after=sa.func.now()))
+    assert protected.value.orig.diag.constraint_name == "dayli_immutable_history"
+
+    with pytest.raises(sa.exc.IntegrityError) as early:
+        with database.admin.begin() as connection:
+            connection.execute(scores.delete().where(scores.c.id == future))
+    assert early.value.orig.diag.constraint_name == "dayli_immutable_history"
 
 
 def test_erase_validation_422_and_unauthenticated_401(energy_api):
@@ -343,55 +439,64 @@ def test_purge_signals_exact_boundaries_and_user_isolation(database, isolated_us
             status="confirmed",
             updated_at=cutoff_48h - timedelta(days=3),
         )
-        session.add_all([s_conf_exact, s_conf_old, s_rej_exact, s_rej_old, s_pending_old, s_u2_old])
+        observations = [s_conf_exact, s_conf_old, s_rej_exact, s_rej_old, s_pending_old, s_u2_old]
+        for observation in observations:
+            observation.source = "android_usage"
+            observation.detection_version = "fixture-detector"
+            if observation.status == "confirmed":
+                observation.confirmed_start_at = observation.start_time
+                observation.confirmed_end_at = observation.end_time
+                observation.confirmed_at = observation.end_time
+                observation.confirmation_method = "USER_ACCEPTED"
+        session.add_all(observations)
         session.flush()
 
-        sig_unlinked_exact = SleepUsageSignal(
+        sig_unlinked_exact = stored_signal(
             user_id=user1, session_id=None, event_type="SCREEN_INTERACTIVE", event_timestamp=cutoff_14d
         )
-        sig_unlinked_expired = SleepUsageSignal(
+        sig_unlinked_expired = stored_signal(
             user_id=user1,
             session_id=None,
             event_type="SCREEN_INTERACTIVE",
             event_timestamp=cutoff_14d - timedelta(seconds=1),
         )
-        sig_conf_exact = SleepUsageSignal(
+        sig_conf_exact = stored_signal(
             user_id=user1,
             session_id=s_conf_exact.id,
             event_type="KEYGUARD_SHOWN",
             event_timestamp=now - timedelta(days=2),
         )
-        sig_conf_expired = SleepUsageSignal(
+        sig_conf_expired = stored_signal(
             user_id=user1,
             session_id=s_conf_old.id,
             event_type="KEYGUARD_SHOWN",
             event_timestamp=now - timedelta(days=3),
         )
-        sig_rej_exact = SleepUsageSignal(
+        sig_rej_exact = stored_signal(
             user_id=user1,
             session_id=s_rej_exact.id,
             event_type="KEYGUARD_HIDDEN",
             event_timestamp=now - timedelta(days=4),
         )
-        sig_rej_expired = SleepUsageSignal(
+        sig_rej_expired = stored_signal(
             user_id=user1,
             session_id=s_rej_old.id,
             event_type="KEYGUARD_HIDDEN",
             event_timestamp=now - timedelta(days=5),
         )
-        sig_pending_fresh = SleepUsageSignal(
+        sig_pending_fresh = stored_signal(
             user_id=user1,
             session_id=s_pending_old.id,
             event_type="SCREEN_NON_INTERACTIVE",
             event_timestamp=now - timedelta(days=6),
         )
-        sig_pending_14d_old = SleepUsageSignal(
+        sig_pending_14d_old = stored_signal(
             user_id=user1,
             session_id=s_pending_old.id,
             event_type="SCREEN_NON_INTERACTIVE",
             event_timestamp=cutoff_14d - timedelta(seconds=1),
         )
-        sig_u2_expired = SleepUsageSignal(
+        sig_u2_expired = stored_signal(
             user_id=user2,
             session_id=s_u2_old.id,
             event_type="SCREEN_INTERACTIVE",
@@ -447,7 +552,7 @@ def test_purge_signals_bounded_batch_and_one_delete_sql(database, isolated_users
     with Session(database.admin) as session:
         for i in range(7):
             session.add(
-                SleepUsageSignal(
+                stored_signal(
                     user_id=user1,
                     session_id=None,
                     event_type="SCREEN_INTERACTIVE",
@@ -531,7 +636,7 @@ def test_aligned_14_day_windows_and_estimate_works_right_after_purge(database, i
 
         # Seed expired signal (>14d) AND fresh overnight signals for target_date
         session.add(
-            SleepUsageSignal(
+            stored_signal(
                 user_id=user1,
                 session_id=None,
                 event_type="KEYGUARD_SHOWN",
@@ -539,13 +644,13 @@ def test_aligned_14_day_windows_and_estimate_works_right_after_purge(database, i
             )
         )
         session.add_all([
-            SleepUsageSignal(
+            stored_signal(
                 user_id=user1,
                 session_id=None,
                 event_type="SCREEN_NON_INTERACTIVE",
                 event_timestamp=datetime(2026, 11, 26, 23, 0, tzinfo=timezone.utc),
             ),
-            SleepUsageSignal(
+            stored_signal(
                 user_id=user1,
                 session_id=None,
                 event_type="SCREEN_INTERACTIVE",

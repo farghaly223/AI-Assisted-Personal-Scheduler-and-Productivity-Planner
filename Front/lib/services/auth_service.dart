@@ -8,6 +8,7 @@ class AuthResult {
   final String? refreshToken;
   final String? userId;
   final bool confirmationRequired;
+  final String? errorCode;
 
   const AuthResult({
     required this.success,
@@ -16,17 +17,35 @@ class AuthResult {
     this.refreshToken,
     this.userId,
     this.confirmationRequired = false,
+    this.errorCode,
   });
+
+  bool get hasSession =>
+      success && accessToken?.isNotEmpty == true && refreshToken?.isNotEmpty == true;
 }
 
 class AuthService {
   final String baseUrl;
   final http.Client _client;
+  AuthResult? _session;
 
   AuthService({
     required this.baseUrl,
     http.Client? client,
   }) : _client = client ?? http.Client();
+
+  AuthResult? get session => _session;
+
+  void keepSession(AuthResult result) {
+    if (!result.hasSession) {
+      throw ArgumentError('A complete session is required');
+    }
+    _session = result;
+  }
+
+  void clearSession() => _session = null;
+
+  void close() => _client.close();
 
   Map<String, String> get _headers => const {
     'Content-Type': 'application/json',
@@ -39,6 +58,20 @@ class AuthService {
         : baseUrl;
     final cleanPath = path.startsWith('/') ? path : '/$path';
     return Uri.parse('$cleanBase$cleanPath');
+  }
+
+  Future<Map<String, dynamic>> readProfile() async {
+    final accessToken = _session?.accessToken;
+    if (accessToken == null) throw StateError('Sign in first');
+    final response = await _client.get(
+      _uri('/profiles/me'),
+      headers: {..._headers, 'Authorization': 'Bearer $accessToken'},
+    );
+    final data = _decodeMap(response.body);
+    if (response.statusCode != 200 || data['id'] != _session?.userId) {
+      throw StateError('Unable to load the signed-in profile');
+    }
+    return data;
   }
 
   Future<AuthResult> login({
@@ -61,7 +94,7 @@ class AuthService {
         final session = data['session'] as Map<String, dynamic>?;
         final user = data['user'] as Map<String, dynamic>?;
 
-        return AuthResult(
+        final result = AuthResult(
           success: true,
           message: 'Signed in successfully',
           accessToken: session?['access_token'] as String?,
@@ -69,6 +102,9 @@ class AuthService {
           userId: user?['id']?.toString(),
           confirmationRequired: data['confirmation_required'] == true,
         );
+        return result.hasSession
+            ? result
+            : const AuthResult(success: false, message: 'Sign in returned an incomplete session.');
       }
 
       return AuthResult(
@@ -124,7 +160,7 @@ class AuthService {
         final needsOtp =
             data['confirmation_required'] == true || session == null;
 
-        return AuthResult(
+        final result = AuthResult(
           success: true,
           message: needsOtp
               ? 'Account created. Enter the 6-digit verification code sent to your email.'
@@ -134,10 +170,15 @@ class AuthService {
           userId: user?['id']?.toString(),
           confirmationRequired: needsOtp,
         );
+        return needsOtp || result.hasSession
+            ? result
+            : const AuthResult(success: false, message: 'Registration returned an incomplete session.');
       }
 
+      final error = data['error'];
       return AuthResult(
         success: false,
+        errorCode: error is Map<String, dynamic> ? error['code'] as String? : null,
         message: _extractErrorMessage(
           data,
           fallback: response.statusCode == 409

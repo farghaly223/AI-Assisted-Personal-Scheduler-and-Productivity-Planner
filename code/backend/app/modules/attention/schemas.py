@@ -1,10 +1,10 @@
 """Attention module API contracts (inputs and outputs)."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, Field, model_validator
+from pydantic import AfterValidator, AwareDatetime, Field, model_validator
 
 from app.core.schemas import Contract, ZoneName, nonblank
 
@@ -41,8 +41,8 @@ class FocusSessionRead(Contract):
 
 class DistractionCreate(Contract):
     focus_session_id: UUID
-    start_at: datetime
-    end_at: datetime
+    start_at: AwareDatetime
+    end_at: AwareDatetime
     app_package: Annotated[str, Field(max_length=255), AfterValidator(nonblank)] | None = None
     detection_source: Annotated[str, Field(max_length=100), AfterValidator(nonblank)] = "mobile_tracker"
     detector_version: Annotated[str, Field(max_length=100), AfterValidator(nonblank)] = "v1.0"
@@ -51,9 +51,18 @@ class DistractionCreate(Contract):
 
     @model_validator(mode="after")
     def check_time_order(self) -> "DistractionCreate":
+        try:
+            self.start_at = self.start_at.astimezone(UTC)
+            self.end_at = self.end_at.astimezone(UTC)
+        except OverflowError:
+            raise ValueError("Distraction timestamps exceed supported UTC dates") from None
         if self.end_at <= self.start_at:
             raise ValueError("end_at must be strictly after start_at")
         return self
+
+
+class DistractionReview(Contract):
+    status: Literal["CONFIRMED", "IGNORED"]
 
 
 class DistractionRead(Contract):

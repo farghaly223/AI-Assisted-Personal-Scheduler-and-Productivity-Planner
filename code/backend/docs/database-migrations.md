@@ -1,22 +1,38 @@
 # DAYLI final database: deployment, ownership and security
 
-Current Supabase revision: **0002_energy**, confirmed by the project owner. Final code revision: **0003_dayli_foundation**. There are 31 application tables: 12 preserved and 19 new. One database, one shared SQLAlchemy Base and one Alembic history remain. No Supabase connection or deployment was performed.
+The deployed Supabase revision is `0003_dayli_foundation`. Fresh installs and upgrades converge at `0005_energy_score_erasure` with 33 application tables in one Alembic history.
 
 ## Manual deployment
 
-Run [upgrade_from_0002_energy.sql](../review/upgrade_from_0002_energy.sql) once in Supabase SQL Editor using migration/admin access. This is the only new deployment SQL artifact, following the latest instruction to continue from Sprint 2. The original Sprint 1/Energy migrations and their historical review files are preserved. Do not rerun their creation scripts.
+The manual export applies the `0004_energy_feedback` and `0005_energy_score_erasure` revisions in one transaction. Run it once in Supabase SQL Editor using migration/admin access. [upgrade_from_0003_dayli_foundation.sql](../review/upgrade_from_0003_dayli_foundation.sql)
 
-Retain a backup and check `SELECT version_num FROM public.alembic_version;` first; it must return exactly one row, `0002_energy`. The upgrade checks its starting revision and conflicting target objects and runs in one transaction. Any error rolls back all changes; review the named constraint rather than resetting data or stamping past an error.
+Retain a backup and check `SELECT version_num FROM public.alembic_version;` first. The query must return exactly one row with `0003_dayli_foundation`. The export checks that revision before applying any schema changes. Any error rolls back the upgrade.
 
-Afterward, the revision must be `0003_dayli_foundation`. Check `SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname='public' ORDER BY tablename;`: all 31 application tables must have RLS enabled. Unrelated Supabase objects are outside this application inventory.
+Afterward, verify revision `0005_energy_score_erasure` and check `SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname='public' ORDER BY tablename;` for RLS on all 33 application tables. For another starting revision, use the reviewed Alembic upgrade that matches the database.
 
 Export verification is local and does not connect: `python -B -m scripts.export_schema --check`. Omitting `--check` regenerates the same one upgrade file. Fresh disposable installations still follow the existing Alembic chain with `alembic upgrade head`; no separate SQL export or history is needed.
 
+### Energy score erasure job
+
+Enable [Supabase Cron](https://supabase.com/docs/guides/cron/quickstart) before deploying `0005_energy_score_erasure`. When `pg_cron` is enabled, the migration registers `dayli_energy_score_erasure` as a database maintenance job that runs once a minute. Each run purges up to 20,000 due scores. Verify that the job is active and inspect its run history after deployment.
+
+If Cron is enabled after the migration, register the same job using the database migration role.
+
+```sql
+SELECT cron.schedule(
+    'dayli_energy_score_erasure', '* * * * *',
+    'SELECT public.dayli_purge_erased_energy_scores()'
+);
+```
+
+Plain PostgreSQL deployments can run the same purge function from a scheduled maintenance job under the migration role. Existing scores get deadlines when a user invokes Energy-only erasure. The migration preserves scores that have no recorded erasure request.
+
 ## Required artifacts
 
-- [Complete ERD](../../../digrams/masterclass/dayli_final_database.puml): all tables, UUID PKs, 71 FKs, cardinality and module ownership.
-- [Data dictionary](database-data-dictionary.md): all 369 columns, types, nullability, defaults, keys, checks, indexes, triggers and relationships.
+- [Foundation ERD](../../../digrams/masterclass/dayli_final_database.puml) and [data dictionary](database-data-dictionary.md) describe the `0003_dayli_foundation` schema.
 - [Incremental migration](../alembic/versions/0003_dayli_foundation.py): frozen SQL, `down_revision = "0002_energy"`, no application model imports.
+- [Forward migration](../alembic/versions/0004_energy_feedback.py) installs Energy feedback and legacy revision storage, adds the corrected sleep timezone field, and aligns the publication guard with Scheduler's DST handling.
+- [Score erasure migration](../alembic/versions/0005_energy_score_erasure.py) adds the score deadline and the maintenance purge.
 - [Complete ORM discovery](../app/core/schema_models.py): the existing Base, with models in their owning module folders.
 - [Applied Sprint 1](../alembic/versions/0001_sprint1_foundation.py) and [Energy](../alembic/versions/0002_energy_tables.py) migrations remain byte-for-byte unchanged.
 - Ownership, security and final integration report are consolidated in this existing guide.
@@ -27,7 +43,7 @@ Export verification is local and does not connect: `python -B -m scripts.export_
 |---|---|---|
 | User | `profiles`, `user_preferences`, `availability_windows` | User services write; other modules read relevant preferences/availability through User interfaces. |
 | Scheduler | `tasks`, `events`, `task_requirements`, `task_outcomes`, `schedules`, `schedule_versions`, `schedule_items`, `unscheduled_tasks`, `schedule_validation_issues` | Scheduler owns inputs, feedback, validation and publication. Decision reads constraints; Rescheduling requests new drafts/publication through Scheduler. Energy/Attention consume relevant task/placement context. |
-| Energy | `sleep_schedules`, `sleep_sessions`, `sleep_usage_signals`, `sleep_quality_ratings`, `recovery_strategies`, `recovery_periods`, `energy_scores` | Energy writes configuration, sleep/recovery observations and energy calculations. Decision/Rescheduling consume exact score versions and confidence. |
+| Energy | `sleep_schedules`, `sleep_sessions`, `sleep_usage_signals`, `sleep_quality_ratings`, `recovery_strategies`, `recovery_periods`, `energy_scores`, `energy_feedback`, `energy_score_revisions` | Energy writes configuration, sleep/recovery observations, energy calculations and feedback. Decision/Rescheduling consume exact score versions and confidence. |
 | Attention | Shared `focus_sessions`, `usage_sync_batches`, `app_classifications`, `app_usage_summaries`, `attention_assessments`, `attention_questionnaire_responses`, `distraction_events`, `attention_scores` | Attention owns focus, usage, questionnaire and distraction/attention data. Energy consumes Focus and shared batches through Attention interfaces. Decision/Rescheduling consume score versions. |
 | Decision Engine | `decision_executions`, `decision_candidates` | Decision writes evaluations, components, alternatives and explanations; Scheduler/Rescheduling consume executions. |
 | Dynamic Rescheduling | `rescheduling_runs`, `rescheduling_changes` | Rescheduling owns triggers/results/affected-item history and calls Decision/Scheduler; it does not overwrite their tables. |
@@ -87,15 +103,17 @@ Raw sleep signals expire within seven days after ingestion; batches/summaries wi
 | postgres/owners/service_role/admin/BYPASSRLS | Never ordinary user CRUD; the existing service key is isolated to private Auth Admin lookup. |
 | Team developers | Verified-user production API access; privileged development DDL belongs to disposable local databases, not unrestricted production accounts. |
 
-All 31 tables have SELECT/INSERT/UPDATE/DELETE policies plus a restrictive ALL ownership fence, using `(SELECT auth.uid())`. UPDATE has USING and WITH CHECK and also needs SELECT. Grants reconcile app tables/tracking and creator defaults; ordinary schema CREATE is revoked. Existing Supabase Auth internals remain untouched.
+All 33 application tables have SELECT/INSERT/UPDATE/DELETE policies plus a restrictive ALL ownership fence, using `(SELECT auth.uid())`. UPDATE has USING and WITH CHECK and also needs SELECT. Grants reconcile app tables, tracking and creator defaults. Ordinary schema CREATE is revoked.
 
 FastAPI verifies JWT signature/issuer/audience/time/subject/role before connection acquisition. user_id comes from that subject. One session.begin() scopes request.jwt.claim.sub/role/claims through set_config(...,true), UTC and row_security=on. Commit/rollback and pool return clear identity; readiness/sessions reject residual identity and accessible admin/owner/DDL roles, even if the old development opt-in is true.
+
+Core requests require the original User and Scheduler input tables. Readiness also requires the registered schema when additional modules are configured. Installed application tables still undergo ownership, RLS and read-grant checks.
 
 SQL credentials remain trusted backend secrets because their holder can set claims; PostgreSQL does not independently verify a JWT string. Never give runtime/migration passwords or service keys to clients/ordinary team accounts. Authorization does not trust editable user metadata. Supabase Auth owns sessions/account lifecycle.
 
 Provision a restricted production LOGIN through a secured administrative workflow, then grant its existing role membership with `GRANT authenticated, dayli_app_writer TO scheduler_runtime;` (replace the name). No password belongs in deployment SQL/logs. Set DATABASE_URL to that role, keep MIGRATION_DATABASE_URL separate, set the legacy admin opt-in false, restart and run `python -m app.core.database_check`/readiness. The private .env was not rewritten. Direct/verified session-mode 5432 with verified TLS remains supported; transaction pooler 6543 is not. Password-bearing scripts.provision_runtime is local only and fails closed remotely.
 
-## Final integration report and limits
+## Foundation integration report and limits
 
 Implemented: required ORM entities, one incremental frozen migration/current SQL export, complete ERD/dictionary, table ownership/service boundaries, RLS/identity/privilege protection, history/concurrency/DST guards and explicit legacy backfills. Existing core APIs are preserved. New tables are exactly those marked new in the ownership inventory/dictionary; Energy adds fields to its existing entities rather than duplicate tables.
 

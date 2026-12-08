@@ -16,10 +16,12 @@ from app.core.database import Database, UnsafeDatabaseRole
 from app.core.config import BACKEND_ROOT
 
 
+FINAL_REVISION = "0005_energy_score_erasure"
 FINAL_TABLES = {
     "profiles", "user_preferences", "tasks", "events",
     "sleep_schedules", "sleep_sessions", "sleep_usage_signals", "sleep_quality_ratings",
     "recovery_strategies", "recovery_periods", "energy_scores", "focus_sessions",
+    "energy_feedback", "energy_score_revisions",
     "availability_windows", "task_requirements", "task_outcomes", "schedules",
     "schedule_versions", "schedule_items", "unscheduled_tasks", "schedule_validation_issues",
     "usage_sync_batches", "app_classifications", "app_usage_summaries", "attention_assessments",
@@ -30,11 +32,14 @@ FINAL_TABLES = {
 
 def test_final_revision_is_additive_and_applied_migrations_are_frozen():
     scripts = ScriptDirectory.from_config(Config(str(BACKEND_ROOT / "alembic.ini")))
-    assert scripts.get_heads() == ["0003_dayli_foundation"]
+    assert scripts.get_heads() == [FINAL_REVISION]
+    assert scripts.get_revision(FINAL_REVISION).down_revision == "0004_energy_feedback"
+    assert scripts.get_revision("0004_energy_feedback").down_revision == "0003_dayli_foundation"
     assert scripts.get_revision("0003_dayli_foundation").down_revision == "0002_energy"
     expected = {
         "0001_sprint1_foundation.py": "55f0831c70d1a2ab507c7756a3556c5d9bf4de60b498676b31980c57234d7611",
         "0002_energy_tables.py": "e2325a985e69bc7f57776a768ed02275681323daa974241519cc809cf3f3f6e3",
+        "0003_dayli_foundation.py": "35bc6274ca455c5d044eb8bd5da640a454a512e8ef4c47eab1efa36907b2d588",
     }
     for name, digest in expected.items():
         assert hashlib.sha256((BACKEND_ROOT / "alembic/versions" / name).read_bytes()).hexdigest() == digest

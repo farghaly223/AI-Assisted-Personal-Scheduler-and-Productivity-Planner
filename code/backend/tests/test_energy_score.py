@@ -51,6 +51,13 @@ def test_users(database):
     return user1, user2
 
 
+def stored_score(**values):
+    return EnergyScore(
+        calculation_key=uuid4(), calculation_version="test-fixture",
+        timezone="UTC", input_snapshot={}, explanation="Synthetic test result", **values,
+    )
+
+
 def test_calculate_all_three_factors_and_typed_columns(energy_api, database):
     user_id = energy_api.users[0]
     target_d = date(2026, 11, 20)
@@ -218,6 +225,7 @@ def test_unconfirmed_sleep_insufficient_data(energy_api, database):
             timezone="UTC",
             status="pending_confirmation",
             source="android_usage",
+            detection_version="fixture-detector",
             confidence=0.8,
         )
         session.add(sleep_sess)
@@ -241,7 +249,7 @@ def test_unconfirmed_sleep_insufficient_data(energy_api, database):
     assert "SLEEP_UNCONFIRMED" in codes
     assert "INSUFFICIENT_DATA" in codes
 
-    # DB confidence is 0.0, and sleep_duration_minutes is NULL (unconfirmed never writes it)
+    # Missing confidence and eligible sleep duration stay NULL in storage.
     with Session(database.admin) as session:
         row = session.scalar(
             sa.select(EnergyScore).where(
@@ -250,7 +258,7 @@ def test_unconfirmed_sleep_insufficient_data(energy_api, database):
             )
         )
         assert row.status == "insufficient_data"
-        assert row.confidence == 0.0
+        assert row.confidence is None
         assert row.score is None
         assert row.energy_level is None
         assert row.sleep_duration_minutes is None
@@ -316,7 +324,7 @@ def test_inactive_or_missing_recovery_strategy_no_error(energy_api, database):
     assert "RECOVERY_NO_DATA" in codes
 
 
-def test_calculate_twice_idempotent_overwrite(energy_api, database):
+def test_calculation_keys_replay_and_new_keys_append(energy_api, database):
     user_id = energy_api.users[0]
     target_d = "2026-11-20"
 
@@ -336,26 +344,19 @@ def test_calculate_twice_idempotent_overwrite(energy_api, database):
         )
         session.commit()
 
-    # First calculate
-    t1 = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
-    with Session(database.admin) as session:
-        r1 = energy_service.calculate_energy_for_date(
-            session, user_id, date(2026, 11, 20), "UTC", now=t1
-        )
-        session.commit()
+    payload = {"target_date": target_d, "timezone": "UTC", "calculation_key": str(uuid4())}
+    url = "/api/v1/energy/calculate"
+    first = energy_api.client.post(url, headers=energy_api.headers, json=payload)
+    assert first.status_code == 200
+    replay = energy_api.client.post(url, headers=energy_api.headers, json=payload)
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    conflict = energy_api.client.post(url, headers=energy_api.headers, json=payload | {"timezone": "Africa/Cairo"})
+    assert conflict.status_code == 409
+    next_score = energy_api.client.post(url, headers=energy_api.headers, json=payload | {"calculation_key": str(uuid4())})
+    assert next_score.status_code == 200
+    assert next_score.json()["id"] != first.json()["id"]
 
-    # Second calculate with new timestamp
-    t2 = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
-    with Session(database.admin) as session:
-        r2 = energy_service.calculate_energy_for_date(
-            session, user_id, date(2026, 11, 20), "UTC", now=t2
-        )
-        session.commit()
-
-    assert r1["id"] == r2["id"]
-    assert r2["calculated_at"] == t2
-
-    # Exactly 1 row in DB
     with Session(database.admin) as session:
         rows = session.scalars(
             sa.select(EnergyScore).where(
@@ -363,7 +364,11 @@ def test_calculate_twice_idempotent_overwrite(energy_api, database):
                 EnergyScore.target_date == date(2026, 11, 20),
             )
         ).all()
-        assert len(rows) == 1
+        assert len(rows) == 2
+        assert {str(row.id) for row in rows} == {first.json()["id"], next_score.json()["id"]}
+        assert all(row.calculation_version == ALGORITHM_VERSION and row.timezone == "UTC" for row in rows)
+        assert all(row.sleep_session_id is not None and row.explanation for row in rows)
+        assert all(row.input_snapshot["sleep"]["duration_minutes"] == 480 for row in rows)
 
 
 def test_concurrent_calculate_for_same_day(energy_api, database):
@@ -396,9 +401,9 @@ def test_concurrent_calculate_for_same_day(energy_api, database):
         futures = [executor.submit(do_calc) for _ in range(4)]
         results = [f.result() for f in futures]
 
-    # All returned same id and succeeded without 5xx
+    # Independent requests append one result each.
     ids = {r["id"] for r in results}
-    assert len(ids) == 1
+    assert len(ids) == 4
 
     with Session(database.admin) as session:
         rows = session.scalars(
@@ -407,7 +412,7 @@ def test_concurrent_calculate_for_same_day(energy_api, database):
                 EnergyScore.target_date == date(2026, 11, 20),
             )
         ).all()
-        assert len(rows) == 1
+        assert len(rows) == 4
 
 
 def test_calculate_never_writes_recovery_periods(energy_api, database):
@@ -504,7 +509,7 @@ def test_current_endpoint_and_no_writes(energy_api, database):
     # Seed an EnergyScore
     with Session(database.admin) as session:
         session.add(
-            EnergyScore(
+            stored_score(
                 user_id=user_id,
                 target_date=date(2026, 11, 20),
                 status="ok",
@@ -532,13 +537,13 @@ def test_history_endpoint_and_pagination(energy_api, database):
     with Session(database.admin) as session:
         for i in range(3):
             session.add(
-                EnergyScore(
+                stored_score(
                     user_id=user_id,
                     target_date=date(2026, 11, 18 + i),
                     status="ok" if i != 1 else "insufficient_data",
                     score=Decimal("80.00") if i != 1 else None,
                     energy_level="HIGH" if i != 1 else None,
-                    confidence=0.8 if i != 1 else 0.0,
+                    confidence=0.8 if i != 1 else None,
                     calculated_at=datetime(2026, 11, 18 + i, 8, 0, tzinfo=timezone.utc),
                 )
             )
@@ -620,7 +625,7 @@ def test_explanation_endpoint_and_cross_user_404(energy_api, database, test_user
 
     # Create score for user2
     with Session(database.admin) as session:
-        score_u2 = EnergyScore(
+        score_u2 = stored_score(
             user_id=user2,
             target_date=date(2026, 11, 20),
             status="ok",
@@ -655,6 +660,21 @@ def test_explanation_endpoint_and_cross_user_404(energy_api, database, test_user
     assert res_random.status_code == 404
 
 
+def test_daily_summary_preserves_task_estimate_beyond_one_day(energy_api):
+    created = energy_api.client.post("/api/v1/tasks", headers=energy_api.headers, json={
+        "title": "Multi-day estimate", "task_type": "FLEXIBLE", "category": "STUDY",
+        "priority": 3, "estimated_duration_minutes": 1500, "deadline": "2026-11-20T16:00:00Z",
+    })
+    assert created.status_code == 201
+    summary = energy_api.client.get(
+        "/api/v1/energy/daily-summary?date=2026-11-20&timezone=UTC", headers=energy_api.headers,
+    )
+    assert summary.status_code == 200
+    workload = summary.json()["workload"]
+    assert workload["total_task_duration"] == 1500
+    assert workload["level"] == "High"
+
+
 def test_unauthenticated_requests_401(energy_api):
     assert energy_api.client.post("/api/v1/energy/calculate", json={"target_date": "2026-11-20", "timezone": "UTC"}).status_code == 401
     assert energy_api.client.get("/api/v1/energy/current").status_code == 401
@@ -673,7 +693,7 @@ def test_internal_interfaces(database, test_users):
 
         # 2. Add score
         session.add(
-            EnergyScore(
+            stored_score(
                 user_id=user1,
                 target_date=date(2026, 11, 20),
                 status="ok",
@@ -778,15 +798,17 @@ def test_available_minutes_from_sleep_schedule(database, test_users):
 
 
 def test_revisions_deduplication_changes_and_insufficient_data(energy_api, database):
-    """Recalculating same inputs creates 1 revision; changed inputs create a 2nd; insufficient_data stores real NULL confidence."""
+    """Retries reuse a revision by key and new calculations append."""
     user_id = energy_api.users[0]
     target_d = date(2026, 11, 20)
+
+    key = str(uuid4())
 
     # Case A: insufficient_data day calculated twice -> exactly 1 revision with confidence IS NULL
     res_insuf1 = energy_api.client.post(
         "/api/v1/energy/calculate",
         headers=energy_api.headers,
-        json={"target_date": target_d.isoformat(), "timezone": "UTC"},
+        json={"target_date": target_d.isoformat(), "timezone": "UTC", "calculation_key": key},
     )
     assert res_insuf1.status_code == 200
     assert res_insuf1.json()["status"] == "insufficient_data"
@@ -794,26 +816,26 @@ def test_revisions_deduplication_changes_and_insufficient_data(energy_api, datab
     res_insuf2 = energy_api.client.post(
         "/api/v1/energy/calculate",
         headers=energy_api.headers,
-        json={"target_date": target_d.isoformat(), "timezone": "UTC"},
+        json={"target_date": target_d.isoformat(), "timezone": "UTC", "calculation_key": key},
     )
     assert res_insuf2.status_code == 200
 
     with Session(database.admin) as session:
         revs = session.scalars(
-            sa.select(EnergyScoreRevision)
+            sa.select(EnergyScore)
             .where(
-                EnergyScoreRevision.user_id == user_id,
-                EnergyScoreRevision.target_date == target_d,
+                EnergyScore.user_id == user_id,
+                EnergyScore.target_date == target_d,
             )
-            .order_by(EnergyScoreRevision.calculated_at.asc(), EnergyScoreRevision.id.asc())
+            .order_by(EnergyScore.calculated_at.asc(), EnergyScore.id.asc())
         ).all()
         assert len(revs) == 1
         assert revs[0].status == "insufficient_data"
         assert revs[0].score is None
         assert revs[0].energy_level is None
         assert revs[0].confidence is None
-        assert revs[0].algorithm_version == ALGORITHM_VERSION
-        assert revs[0].result["algorithm_version"] == ALGORITHM_VERSION
+        assert revs[0].calculation_version == ALGORITHM_VERSION
+        assert revs[0].insights["algorithm_version"] == ALGORITHM_VERSION
 
     # Case B: Add confirmed sleep -> status/score/confidence change -> creates 2nd revision
     with Session(database.admin) as session:
@@ -832,10 +854,11 @@ def test_revisions_deduplication_changes_and_insufficient_data(energy_api, datab
         )
         session.commit()
 
+    key = str(uuid4())
     res_ok1 = energy_api.client.post(
         "/api/v1/energy/calculate",
         headers=energy_api.headers,
-        json={"target_date": target_d.isoformat(), "timezone": "UTC"},
+        json={"target_date": target_d.isoformat(), "timezone": "UTC", "calculation_key": key},
     )
     assert res_ok1.status_code == 200
     score_id = res_ok1.json()["id"]
@@ -844,23 +867,27 @@ def test_revisions_deduplication_changes_and_insufficient_data(energy_api, datab
     res_ok2 = energy_api.client.post(
         "/api/v1/energy/calculate",
         headers=energy_api.headers,
-        json={"target_date": target_d.isoformat(), "timezone": "UTC"},
+        json={"target_date": target_d.isoformat(), "timezone": "UTC", "calculation_key": key},
     )
     assert res_ok2.status_code == 200
 
     with Session(database.admin) as session:
         revs2 = session.scalars(
-            sa.select(EnergyScoreRevision)
+            sa.select(EnergyScore)
             .where(
-                EnergyScoreRevision.user_id == user_id,
-                EnergyScoreRevision.target_date == target_d,
+                EnergyScore.user_id == user_id,
+                EnergyScore.target_date == target_d,
             )
-            .order_by(EnergyScoreRevision.calculated_at.asc(), EnergyScoreRevision.id.asc())
+            .order_by(EnergyScore.calculated_at.asc(), EnergyScore.id.asc())
         ).all()
         assert len(revs2) == 2
         assert revs2[1].status == "ok"
         assert revs2[1].confidence is not None
-        assert revs2[1].algorithm_version == ALGORITHM_VERSION
+        assert revs2[1].calculation_version == ALGORITHM_VERSION
+
+    history = energy_api.client.get(f"/api/v1/energy/revisions?target_date={target_d}", headers=energy_api.headers)
+    assert history.status_code == 200
+    assert [row["id"] for row in history.json()["items"]] == [score_id, res_insuf1.json()["id"]]
 
     # Explanation endpoint includes algorithm_version
     res_exp = energy_api.client.get(
@@ -892,11 +919,13 @@ def test_concurrent_calculate_no_duplicate_revisions(energy_api, database):
         )
         session.commit()
 
+    key = str(uuid4())
+
     def do_calc():
         return energy_api.client.post(
             "/api/v1/energy/calculate",
             headers=energy_api.headers,
-            json={"target_date": target_d.isoformat(), "timezone": "UTC"},
+            json={"target_date": target_d.isoformat(), "timezone": "UTC", "calculation_key": key},
         )
 
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -907,9 +936,9 @@ def test_concurrent_calculate_no_duplicate_revisions(energy_api, database):
 
     with Session(database.admin) as session:
         revs = session.scalars(
-            sa.select(EnergyScoreRevision).where(
-                EnergyScoreRevision.user_id == user_id,
-                EnergyScoreRevision.target_date == target_d,
+            sa.select(EnergyScore).where(
+                EnergyScore.user_id == user_id,
+                EnergyScore.target_date == target_d,
             )
         ).all()
         assert len(revs) == 1

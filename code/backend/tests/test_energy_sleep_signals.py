@@ -1,5 +1,6 @@
 """Tests for Sleep Usage Signals Sync and Sleep Candidate Estimation endpoints."""
 
+from functools import partial
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -19,6 +20,14 @@ def energy_api(api):
         api.client.app.include_router(energy_router, prefix="/api/v1")
         api.client.app.state._energy_router_included = True
     return api
+
+
+@pytest.fixture
+def fixed_estimate_clock(monkeypatch):
+    # Fixed-date database fixtures should stay within the real 14-day intake window.
+    monkeypatch.setattr(signals_service, "estimate_sleep_session", partial(
+        signals_service.estimate_sleep_session, now=datetime(2026, 11, 22, 20, tzinfo=timezone.utc),
+    ))
 
 
 def test_signals_sync_happy_path_and_deduplication(energy_api):
@@ -64,6 +73,24 @@ def test_signals_sync_happy_path_and_deduplication(energy_api):
     assert res_dup.status_code == 200
     # 3 received, 2 unique events in payload, 2 inserted, 1 intra-payload duplicate
     assert res_dup.json() == {"received": 3, "inserted": 2, "duplicates": 1}
+
+
+def test_signal_client_keys_are_scoped_to_a_device(energy_api):
+    now = datetime.now(timezone.utc)
+    event = {"event_type": "SCREEN_NON_INTERACTIVE", "timestamp": now.isoformat(), "client_event_id": str(uuid4())}
+    payload = {"timezone": "UTC", "device_id": str(uuid4()), "screen_events": [event]}
+    url = "/api/v1/energy/sleep/signals/sync"
+    first = energy_api.client.post(url, headers=energy_api.headers, json=payload)
+    assert first.status_code == 200
+    assert first.json()["inserted"] == 1
+    replay = energy_api.client.post(url, headers=energy_api.headers, json=payload)
+    assert replay.json()["duplicates"] == 1
+    second = energy_api.client.post(url, headers=energy_api.headers, json=payload | {"device_id": str(uuid4())})
+    assert second.json()["inserted"] == 1
+    changed = energy_api.client.post(url, headers=energy_api.headers, json=payload | {
+        "screen_events": [event | {"timestamp": (now - timedelta(minutes=1)).isoformat()}],
+    })
+    assert changed.status_code == 409
 
 
 def test_signals_sync_validations(energy_api):
@@ -197,13 +224,13 @@ def test_signals_sync_sql_statement_count_is_constant(energy_api):
     finally:
         event.remove(energy_api.database.runtime.engine, "before_cursor_execute", capture_5000)
 
-    # Both must issue constant SQL statements (1 bounded purge DELETE + 1 bulk INSERT on sleep_usage_signals)
-    assert len(signal_queries_1) == 2
-    assert len(signal_queries_5000) == 2
+    # Both issue a bounded purge, one legacy lookup and one bulk insert.
+    assert len(signal_queries_1) == 3
+    assert len(signal_queries_5000) == 3
     assert len(all_queries_1) == len(all_queries_5000)
 
 
-def test_estimate_full_night_africa_cairo_and_signal_linking(energy_api):
+def test_estimate_full_night_africa_cairo_and_signal_linking(energy_api, fixed_estimate_clock):
     # Fixed wake-up date
     target_date_str = "2026-11-20"
     target_date = date(2026, 11, 20)
@@ -227,10 +254,10 @@ def test_estimate_full_night_africa_cairo_and_signal_linking(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-19 21:30:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-20 05:30:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-19 21:30:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-20 05:30:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -277,7 +304,7 @@ def test_estimate_full_night_africa_cairo_and_signal_linking(energy_api):
     assert data2["session"]["id"] == session_id
 
 
-def test_estimate_insufficient_data_when_no_signals(energy_api):
+def test_estimate_insufficient_data_when_no_signals(energy_api, fixed_estimate_clock):
     res = energy_api.client.post(
         "/api/v1/energy/sleep/estimate",
         headers=energy_api.headers,
@@ -313,7 +340,7 @@ def test_estimate_target_date_validation(energy_api):
     assert res_past.status_code == 422
 
 
-def test_schedule_used_when_active_and_ignored_when_inactive(energy_api):
+def test_schedule_used_when_active_and_ignored_when_inactive(energy_api, fixed_estimate_clock):
     user_id = energy_api.users[0]
     target_date = "2026-11-22"
 
@@ -321,10 +348,10 @@ def test_schedule_used_when_active_and_ignored_when_inactive(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-21 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-22 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-21 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-22 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -362,10 +389,10 @@ def test_schedule_used_when_active_and_ignored_when_inactive(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-21 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-22 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-21 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-22 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -383,7 +410,7 @@ def test_schedule_used_when_active_and_ignored_when_inactive(energy_api):
     assert conf_with_sched > conf_without_sched
 
 
-def test_estimate_reject_re_estimate_and_signal_ownership(energy_api):
+def test_estimate_reject_re_estimate_and_signal_ownership(energy_api, fixed_estimate_clock):
     """Test lifecycle: estimate -> reject -> estimate again produces new session owning signals."""
     user_id = energy_api.users[0]
     target_date = "2026-11-18"
@@ -391,10 +418,10 @@ def test_estimate_reject_re_estimate_and_signal_ownership(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-17 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-18 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-17 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-18 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -421,8 +448,8 @@ def test_estimate_reject_re_estimate_and_signal_ownership(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
-                VALUES (:user_id, 'SCREEN_INTERACTIVE', '2026-11-18 06:00:00+00')
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
+                VALUES (:user_id, 'SCREEN_INTERACTIVE', '2026-11-18 06:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -448,7 +475,7 @@ def test_estimate_reject_re_estimate_and_signal_ownership(energy_api):
         assert linked_to_s2 == 3
 
 
-def test_signals_not_stolen_from_confirmed_session(energy_api):
+def test_signals_not_stolen_from_confirmed_session(energy_api, fixed_estimate_clock):
     """Signals linked to another non-rejected session of the same user are not stolen."""
     user_id = energy_api.users[0]
     target_date1 = "2026-11-16"
@@ -456,10 +483,10 @@ def test_signals_not_stolen_from_confirmed_session(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-15 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-16 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-15 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-16 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -484,10 +511,10 @@ def test_signals_not_stolen_from_confirmed_session(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-16 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-17 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-16 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-17 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -518,17 +545,17 @@ def test_signals_not_stolen_from_confirmed_session(energy_api):
         assert s2_signals == 2
 
 
-def test_delete_session_cascades_to_linked_signals(energy_api):
+def test_delete_session_cascades_to_linked_signals(energy_api, fixed_estimate_clock):
     user_id = energy_api.users[0]
     target_date = "2026-11-15"
 
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-14 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-15 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-14 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-15 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -556,7 +583,7 @@ def test_delete_session_cascades_to_linked_signals(energy_api):
         assert count == 0
 
 
-def test_estimate_race_condition_idempotent_return(energy_api, monkeypatch):
+def test_estimate_race_condition_idempotent_return(energy_api, fixed_estimate_clock, monkeypatch):
     """Test that when a concurrent estimate creates the session first, IntegrityError is caught and existing session is returned."""
     user_id = energy_api.users[0]
     target_date = "2026-11-14"
@@ -565,10 +592,10 @@ def test_estimate_race_condition_idempotent_return(energy_api, monkeypatch):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-13 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-14 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-13 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-14 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user_id},
         )
@@ -608,7 +635,7 @@ def test_estimate_race_condition_idempotent_return(energy_api, monkeypatch):
     assert res2.json()["session"]["id"] == s1_id
 
 
-def test_cross_user_isolation_for_signals_and_estimate(energy_api):
+def test_cross_user_isolation_for_signals_and_estimate(energy_api, fixed_estimate_clock):
     # User 0 has signals
     user0_id = energy_api.users[0]
     target_date = "2026-11-13"
@@ -616,10 +643,10 @@ def test_cross_user_isolation_for_signals_and_estimate(energy_api):
     with energy_api.database.admin.connect() as conn:
         conn.execute(
             sa.text("""
-                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp)
+                INSERT INTO public.sleep_usage_signals (user_id, event_type, event_timestamp, device_id, client_event_id)
                 VALUES
-                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-12 23:00:00+00'),
-                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-13 07:00:00+00')
+                    (:user_id, 'SCREEN_NON_INTERACTIVE', '2026-11-12 23:00:00+00', :user_id, gen_random_uuid()),
+                    (:user_id, 'SCREEN_INTERACTIVE', '2026-11-13 07:00:00+00', :user_id, gen_random_uuid())
             """),
             {"user_id": user0_id},
         )

@@ -1,6 +1,6 @@
 """Sleep session and sleep quality service functions with owner filtering and concurrency safety."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -75,12 +75,14 @@ def _precheck_rating_exists(session: Session, session_id: UUID) -> None:
 
 
 def _to_session_dict(row: SleepSession, quality_rating: int | None = None) -> dict:
+    start_time = row.confirmed_start_at or row.start_time
+    end_time = row.confirmed_end_at or row.end_time
     return {
         "id": row.id,
-        "start_time": row.start_time,
-        "end_time": row.end_time,
-        "duration_minutes": row.duration_minutes,
-        "timezone": row.timezone,
+        "start_time": start_time,
+        "end_time": end_time,
+        "duration_minutes": calculate_duration_minutes(start_time, end_time),
+        "timezone": row.confirmed_timezone or row.timezone,
         "sleep_date": row.sleep_date,
         "source": row.source,
         "confidence": row.confidence,
@@ -113,9 +115,9 @@ def create_manual_session(session: Session, user_id: UUID, payload: SleepSession
         confidence=1.0,
         status="confirmed",
     )
-    session.add(row)
     try:
         with session.begin_nested():
+            session.add(row)
             session.flush()
     except IntegrityError as exc:
         _map_integrity_error(exc)
@@ -227,61 +229,63 @@ def confirm_or_update_session(
         sa.select(SleepSession).where(
             SleepSession.user_id == user_id,
             SleepSession.id == session_id,
-        )
+        ).with_for_update()
     )
     if row is None:
         raise APIError(404, "not_found", "Sleep session was not found")
 
-    current_status = row.status
-    target_status = payload.status
-
-    if current_status == "rejected":
+    if row.status == "rejected":
+        if payload.status == "rejected":
+            return _to_session_dict(row)
         raise APIError(409, "conflict", "Rejected sessions cannot be modified or confirmed")
 
-    if current_status == "confirmed" and target_status == "rejected":
-        raise APIError(409, "conflict", "Confirmed sessions cannot be rejected")
-
-    if target_status == "rejected":
+    if payload.status == "rejected":
+        if row.status in ("confirmed", "corrected"):
+            raise APIError(409, "conflict", "Confirmed sessions cannot be rejected")
         row.status = "rejected"
+        session.flush()
+        session.refresh(row)
+        return _to_session_dict(row)
+
+    previous_start = row.confirmed_start_at or row.start_time
+    previous_end = row.confirmed_end_at or row.end_time
+    previous_tz = row.confirmed_timezone or row.timezone
+    start = payload.start_time or previous_start
+    end = payload.end_time or previous_end
+    zone = payload.timezone or previous_tz
+    changed = (start, end, zone) != (previous_start, previous_end, previous_tz)
+    if row.status == "pending_confirmation" or changed:
+        if end <= start:
+            raise APIError(422, "invalid_request", "End time must be after start time")
+        duration = calculate_duration_minutes(start, end)
+        if duration < 30 or duration > 1440:
+            raise APIError(422, "invalid_request", "Duration must be between 30 minutes and 24 hours")
+
+        sleep_date = end.astimezone(ZoneInfo(zone)).date()
+        is_estimate = row.source == "android_usage"
+        _precheck_session_conflicts(
+            session, user_id, row.start_time if is_estimate else start,
+            row.end_time if is_estimate else end, sleep_date, exclude_id=row.id,
+        )
+        corrected = is_estimate and (start, end, zone) != (row.start_time, row.end_time, row.timezone)
         try:
             with session.begin_nested():
+                if not is_estimate:
+                    row.start_time, row.end_time, row.timezone = start, end, zone
+                    row.duration_minutes = duration
+                row.confirmed_start_at, row.confirmed_end_at = start, end
+                row.confirmed_at = datetime.now(timezone.utc)
+                row.confirmed_timezone = zone if zone != row.timezone else None
+                row.confirmation_method = (
+                    ("USER_CORRECTED" if corrected else "USER_ACCEPTED") if is_estimate else "MANUAL"
+                )
+                row.status = "corrected" if corrected else "confirmed"
+                row.sleep_date = sleep_date
                 session.flush()
         except IntegrityError as exc:
             _map_integrity_error(exc)
         session.refresh(row)
-        return _to_session_dict(row, quality_rating=None)
 
-    # target_status is "confirmed"
-    merged_start = payload.start_time if payload.start_time is not None else row.start_time
-    merged_end = payload.end_time if payload.end_time is not None else row.end_time
-    merged_tz = payload.timezone if payload.timezone is not None else row.timezone
-
-    if merged_end <= merged_start:
-        raise APIError(422, "invalid_request", "End time must be after start time")
-
-    duration = calculate_duration_minutes(merged_start, merged_end)
-    if duration < 30 or duration > 1440:
-        raise APIError(422, "invalid_request", "Duration must be between 30 minutes and 24 hours")
-
-    tz = ZoneInfo(merged_tz)
-    sleep_date = merged_end.astimezone(tz).date()
-
-    _precheck_session_conflicts(session, user_id, merged_start, merged_end, sleep_date, exclude_id=row.id)
-
-    row.status = "confirmed"
-    row.start_time = merged_start
-    row.end_time = merged_end
-    row.timezone = merged_tz
-    row.duration_minutes = duration
-    row.sleep_date = sleep_date
-
-    try:
-        with session.begin_nested():
-            session.flush()
-    except IntegrityError as exc:
-        _map_integrity_error(exc)
-
-    session.refresh(row)
     rating = session.scalar(
         sa.select(SleepQualityRating.rating).where(
             SleepQualityRating.session_id == row.id,
@@ -319,7 +323,7 @@ def create_quality_rating(
     if sleep_sess is None:
         raise APIError(404, "not_found", "Sleep session was not found")
 
-    if sleep_sess.status != "confirmed":
+    if sleep_sess.status not in ("confirmed", "corrected"):
         raise APIError(409, "conflict", "Quality ratings can only be added to confirmed sleep sessions")
 
     _precheck_rating_exists(session, session_id)

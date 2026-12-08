@@ -38,7 +38,7 @@ def test_every_table_is_covered_by_four_operations_and_a_restrictive_ownership_f
         assert not connection.scalar(sa.text("SELECT has_function_privilege('authenticated','public.dayli_publish_pointer()','EXECUTE')"))
 
 
-def test_all_31_tables_enforce_user_isolation_with_real_owned_records(database,signer,users):
+def test_all_tables_enforce_user_isolation_with_real_owned_records(database,signer,users):
     updates = {
         "profiles":{"full_name":"bad"}, "user_preferences":{"timezone":"UTC"}, "tasks":{"title":"bad"}, "events":{"title":"bad"},
         "availability_windows":{"weekday":1}, "task_requirements":{"required_energy_level":"LOW"}, "task_outcomes":{"task_id":None},
@@ -47,6 +47,7 @@ def test_all_31_tables_enforce_user_isolation_with_real_owned_records(database,s
         "sleep_schedules":{"bedtime":sa.text("TIME '22:00'")}, "sleep_sessions":{"confidence":0.5}, "sleep_usage_signals":{"session_id":None},
         "sleep_quality_ratings":{"rating":5}, "recovery_strategies":{"work_duration_minutes":30}, "recovery_periods":{"status":"TAKEN"},
         "energy_scores":{"sleep_session_id":None}, "focus_sessions":{"status":"COMPLETED"}, "usage_sync_batches":{"status":"FAILED"},
+        "energy_feedback":{"felt_energy":1},
         "app_classifications":{"classification":"NEUTRAL"}, "app_usage_summaries":{"foreground_seconds":100},
         "attention_assessments":{"result_summary":"bad"}, "attention_questionnaire_responses":{"answer_value":"4"},
         "distraction_events":{"status":"CONFIRMED"}, "attention_scores":{"assessment_id":None},
@@ -66,13 +67,14 @@ def test_all_31_tables_enforce_user_isolation_with_real_owned_records(database,s
             key = next(iter(target.primary_key.columns))
             predicate = key==row[key.name]
             assert session.execute(sa.select(target).where(predicate)).all()==[],name
-            assert session.execute(target.update().where(predicate).values(**updates[name])).rowcount==0,name
+            if name != "energy_score_revisions":
+                assert session.execute(target.update().where(predicate).values(**updates[name])).rowcount==0,name
             if name not in {"profiles","user_preferences"}:
                 assert session.execute(target.delete().where(predicate)).rowcount==0,name
     with pytest.raises(DBAPIError) as error,database.runtime.user_session(signer.token(users[1]),signer.verifier) as session:
         insert(session.connection(),"availability_windows",users[0],weekday=1,start_time=sa.text("TIME '09:00'"),end_time=sa.text("TIME '17:00'"),timezone="UTC")
     assert error.value.orig.sqlstate=="42501"
-    for name,column in (("energy_scores","score"),("attention_scores","score"),("task_outcomes","outcome")):
+    for name,column in (("energy_scores","score"),("energy_score_revisions","score"),("attention_scores","score"),("task_outcomes","outcome")):
         with pytest.raises(DBAPIError) as error,database.runtime.user_session(signer.token(users[0]),signer.verifier) as session:
             target = table(name)
             session.execute(target.update().values(**{column:sa.column(column)}))

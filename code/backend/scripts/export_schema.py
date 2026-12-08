@@ -9,9 +9,9 @@ from alembic.config import Config
 from app.core.config import BACKEND_ROOT
 
 
-HEAD = "0003_dayli_foundation"
-START = "0002_energy"
-FILENAME = "upgrade_from_0002_energy.sql"
+HEAD = "0005_energy_score_erasure"
+START = "0003_dayli_foundation"
+FILENAME = f"upgrade_from_{START}.sql"
 
 
 def export_sql() -> str:

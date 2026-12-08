@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import SupabaseJWTVerifier
 from app.core.config import validate_database_url
+from app.core.models import APPLICATION_TABLES
 from app.core.registry import managed_table_names
 
 
@@ -25,7 +26,8 @@ def create_database_engine(url: str | URL, *, pool_size: int = 5) -> Engine:
     )
 
 
-def assert_runtime_role(connection: sa.Connection, *, allow_admin_runtime: bool = False) -> None:
+def assert_runtime_role(connection: sa.Connection, *, allow_admin_runtime: bool = False,
+                        required_tables: frozenset[str] | None = None) -> None:
     # Keep the old keyword for callers, but it no longer relaxes user isolation.
     role = connection.execute(sa.text("""
         SELECT current_user AS role, session_user AS login,
@@ -79,6 +81,8 @@ def assert_runtime_role(connection: sa.Connection, *, allow_admin_runtime: bool 
     """)):
         raise UnsafeDatabaseRole("Runtime must not own or create database schemas or application objects")
     table_names = managed_table_names()
+    if required_tables is None:
+        required_tables = table_names
     tables = connection.execute(sa.text("""
         SELECT c.relname, c.relrowsecurity,
                pg_catalog.pg_has_role(session_user, c.relowner, 'MEMBER') AS can_own,
@@ -91,10 +95,10 @@ def assert_runtime_role(connection: sa.Connection, *, allow_admin_runtime: bool 
                    WHERE f.conrelid=c.oid AND f.contype='f'
                      AND f.confrelid=to_regclass('public.profiles')
                ))
-    """), {"table_names": sorted(table_names)}).mappings().all()
+    """), {"table_names": sorted(table_names | required_tables)}).mappings().all()
     installed = {r["relname"] for r in tables}
-    if not table_names <= installed or any(not r["relrowsecurity"] for r in tables if r["relname"] != "alembic_version"):
-        raise UnsafeDatabaseRole("All registered application tables must exist and have RLS enabled")
+    if not required_tables <= installed or any(not r["relrowsecurity"] for r in tables if r["relname"] != "alembic_version"):
+        raise UnsafeDatabaseRole("Required application tables must exist and installed tables must have RLS enabled")
     if any(r["can_own"] for r in tables):
         raise UnsafeDatabaseRole("All registered application tables must have RLS enabled and must not be owned by an accessible runtime role")
     if any(not r["can_select"] for r in tables if r["relname"] != "alembic_version"):
@@ -111,9 +115,9 @@ class Database:
         self.engine = engine
         self.allow_admin_runtime = allow_admin_runtime
 
-    def check_connection(self) -> None:
+    def check_connection(self, *, required_tables: frozenset[str] | None = None) -> None:
         with self.engine.connect() as connection:
-            assert_runtime_role(connection, allow_admin_runtime=self.allow_admin_runtime)
+            assert_runtime_role(connection, allow_admin_runtime=self.allow_admin_runtime, required_tables=required_tables)
             if connection.scalar(sa.text("SELECT 1")) != 1:
                 raise RuntimeError("Database connection check failed")
             if connection.scalar(sa.text("SELECT auth.uid()")) is not None:
@@ -125,7 +129,8 @@ class Database:
         with Session(self.engine, expire_on_commit=False) as session:
             with session.begin():
                 connection = session.connection()
-                assert_runtime_role(connection, allow_admin_runtime=self.allow_admin_runtime)
+                # Core auth and CRUD can serve requests while feature migrations are pending.
+                assert_runtime_role(connection, allow_admin_runtime=self.allow_admin_runtime, required_tables=APPLICATION_TABLES)
                 if connection.scalar(sa.text("SELECT auth.uid()")) is not None:
                     raise UnsafeDatabaseRole("Unscoped pooled connection contains a user identity")
                 subject = str(identity.user_id)

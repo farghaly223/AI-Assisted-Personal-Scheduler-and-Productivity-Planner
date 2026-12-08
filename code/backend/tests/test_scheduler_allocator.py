@@ -63,6 +63,29 @@ def test_split_keeps_every_session_at_least_the_minimum():
     assert spans(result) == [(at(9), at(9, 50)), (at(11), at(11, 30))]
 
 
+def test_split_reserves_capacity_for_two_later_minimum_sessions():
+    result = allocate_tasks_to_slots([task(95, can_split=True, min_session=30)], [
+        Interval(at(9), at(9, 50)), Interval(at(11), at(11, 30)), Interval(at(12), at(12, 30)),
+    ])
+    assert spans(result) == [(at(9), at(9, 35)), (at(11), at(11, 30)), (at(12), at(12, 30))]
+    assert not result.unscheduled
+
+
+def test_split_does_not_reuse_minutes_in_overlapping_windows():
+    result = allocate_tasks_to_slots([task(80, can_split=True, min_session=30)], [
+        Interval(at(9), at(9, 50)), Interval(at(9, 30), at(10, 20)),
+    ])
+    assert spans(result) == [(at(9), at(9, 50)), (at(9, 50), at(10, 20))]
+
+
+def test_split_reserves_a_minimum_session_in_an_overlapping_window():
+    result = allocate_tasks_to_slots([task(95, can_split=True, min_session=30)], [
+        Interval(at(9), at(9, 50)), Interval(at(9, 40), at(10, 10)), Interval(at(12), at(12, 30)),
+    ])
+    assert spans(result) == [(at(9), at(9, 35)), (at(9, 40), at(10, 10)), (at(12), at(12, 30))]
+    assert not result.unscheduled
+
+
 def test_deadline_clips_the_slot():
     result = allocate_tasks_to_slots([task(90, deadline=at(10))], [Interval(at(9), at(17))])
     assert result.placements == []

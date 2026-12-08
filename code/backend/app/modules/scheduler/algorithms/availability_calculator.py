@@ -1,9 +1,9 @@
 """Availability calculator: weekly availability windows minus busy intervals."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from app.modules.scheduler.algorithms.time_intervals import Interval, subtract_intervals
+from app.modules.scheduler.algorithms.time_intervals import Interval, resolve_local_time, subtract_intervals
 
 # Assumption confirmed in docs/database-migrations.md:
 # availability_windows.weekday 0 = Monday ... 6 = Sunday (like Python's weekday()).
@@ -41,12 +41,13 @@ def expand_availability(windows, range_start: datetime, range_end: datetime) -> 
             if day.weekday() == _python_weekday(window.weekday) and _valid_on(window, day):
                 overnight = window.end_time < window.start_time
                 end_day = day + timedelta(days=1) if overnight else day
-                start = datetime.combine(day, window.start_time, tzinfo=zone).astimezone(timezone.utc)
-                end = datetime.combine(end_day, window.end_time, tzinfo=zone).astimezone(timezone.utc)
-                clipped_start = max(start, range_start)
-                clipped_end = min(end, range_end)
-                if clipped_start < clipped_end:
-                    found.append(Interval(clipped_start, clipped_end))
+                start = resolve_local_time(day, window.start_time, zone)
+                end = resolve_local_time(end_day, window.end_time, zone)
+                if start is not None and end is not None:
+                    clipped_start = max(start, range_start)
+                    clipped_end = min(end, range_end)
+                    if clipped_start < clipped_end:
+                        found.append(Interval(clipped_start, clipped_end))
             day += timedelta(days=1)
     return sorted(set(found), key=lambda interval: interval.start)
 

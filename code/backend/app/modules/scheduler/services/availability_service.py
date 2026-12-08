@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.modules.scheduler.algorithms.availability_calculator import calculate_available_slots
 from app.modules.scheduler.algorithms.busy_calculator import calculate_busy_blocks
+from app.modules.scheduler.algorithms.time_intervals import merge_intervals
 from app.modules.scheduler.models import Event, Task
 from app.modules.user.planning_models import AvailabilityWindow
 
@@ -40,5 +41,5 @@ def get_availability(session: Session, start: datetime, end: datetime, minimum_m
         "slots": [{"start_at": s.start, "end_at": s.end, "duration_minutes": s.minutes} for s in slots],
         "busy": [{"kind": b.kind, "source_id": b.source_id, "start_at": b.interval.start,
                   "end_at": b.interval.end, "occurrence_date": b.occurrence_date} for b in busy],
-        "total_available_minutes": sum(s.minutes for s in slots),
+        "total_available_minutes": sum(s.minutes for s in merge_intervals(slots)),
     }

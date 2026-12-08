@@ -132,6 +132,33 @@ def test_database_rejects_local_gaps_and_folds_including_half_hour_transitions(d
     assert error.value.orig.sqlstate == "23514"
 
 
+@pytest.mark.parametrize("day,invalid_hour,valid_utc_hour", [
+    (date(2026, 3, 8), 2, 13),
+    (date(2026, 11, 1), 1, 14),
+])
+def test_publication_uses_valid_availability_on_dst_transition_days(database, users, day, invalid_hour, valid_utc_hour):
+    from app.modules.scheduler.algorithms.availability_calculator import expand_availability
+    from app.modules.scheduler.algorithms.time_intervals import Interval
+
+    owner = users[0]
+    zone = "America/New_York"
+    start = datetime.combine(day, time(), timezone.utc)
+    end = start + timedelta(days=1)
+    valid_start = start + timedelta(hours=valid_utc_hour)
+    with database.admin.begin() as connection:
+        windows = [
+            insert(connection, "availability_windows", owner, weekday=6, timezone=zone,
+                   start_time=time(invalid_hour, 30), end_time=time(4)),
+            insert(connection, "availability_windows", owner, weekday=6, timezone=zone,
+                   start_time=time(9), end_time=time(10)),
+        ]
+        version = draft(connection, owner, window_start_at=start, window_end_at=end)
+        placement(connection, owner, version, task(connection, owner), start_at=valid_start,
+                  end_at=valid_start + timedelta(minutes=30))
+        publish(connection, version["id"])
+        assert expand_availability(windows, start, end) == [Interval(valid_start, valid_start + timedelta(hours=1))]
+
+
 def test_weekly_events_keep_the_same_local_clock_across_dst(database, users):
     owner = users[0]
     with database.admin.begin() as connection:

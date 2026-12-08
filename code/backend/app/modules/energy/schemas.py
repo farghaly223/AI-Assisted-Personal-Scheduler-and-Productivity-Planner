@@ -112,7 +112,7 @@ class SleepSessionRead(Contract):
     timezone: str
     sleep_date: dt_date
     source: str
-    confidence: float
+    confidence: float | None
     status: str
     created_at: datetime
     updated_at: datetime
@@ -157,10 +157,12 @@ EventType = Literal[
 class ScreenEvent(Contract):
     event_type: EventType
     timestamp: Instant
+    client_event_id: UUID | None = None
 
 
 class SignalSyncRequest(Contract):
     timezone: ZoneName
+    device_id: UUID | None = None
     screen_events: list[ScreenEvent] = Field(min_length=1, max_length=5000)
     date: dt_date | None = None
 
@@ -355,6 +357,7 @@ class RecoverySummaryResponse(Contract):
 class EnergyCalculateRequest(Contract):
     target_date: dt_date
     timezone: ZoneName
+    calculation_key: UUID | None = None
 
 
 class InsightDetailRead(Contract):
@@ -447,6 +450,7 @@ class EnergyDataEraseRequest(Contract):
 
 class EnergyDataEraseResponse(Contract):
     deleted: dict[str, int]
+    retained: list[str]
 
 
 class EnergyFeedbackCreate(Contract):

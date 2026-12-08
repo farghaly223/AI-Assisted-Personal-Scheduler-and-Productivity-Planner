@@ -16,7 +16,7 @@ class TaskLoad:
     """Individual task cognitive/effort load.
 
     Attributes:
-        duration_minutes: Task planned duration in minutes (strict int 1..1440).
+        duration_minutes: Full task estimate in minutes (positive PostgreSQL integer).
         priority: Task priority rating (strict int 1..5).
         completed: Whether task is completed (bool), or None if tracking is unavailable.
     """
@@ -30,9 +30,9 @@ class TaskLoad:
             raise ValueError(
                 f"Invalid duration_minutes type: {type(self.duration_minutes).__name__}. Expected int."
             )
-        if self.duration_minutes < 1 or self.duration_minutes > 1440:
+        if not 1 <= self.duration_minutes <= 2**31 - 1:
             raise ValueError(
-                f"duration_minutes {self.duration_minutes} out of valid range 1..1440."
+                f"duration_minutes {self.duration_minutes} is outside the supported task range."
             )
 
         if isinstance(self.priority, bool) or not isinstance(self.priority, int):

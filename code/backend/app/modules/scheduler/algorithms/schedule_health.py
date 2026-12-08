@@ -31,7 +31,8 @@ class HealthIssue:
     title: str | None = None
 
 
-def check_items(primary: list[Subject], commitments: list[Subject], availability: list[Interval] | None) -> list[HealthIssue]:
+def check_items(primary: list[Subject], commitments: list[Subject], availability: list[Interval] | None, *,
+                hard_availability: bool = False) -> list[HealthIssue]:
     """Problems of the primary items; commitments (events, fixed tasks) are the fixed background.
 
     Overlaps between two commitments are not reported: they are not caused by the schedule.
@@ -43,7 +44,7 @@ def check_items(primary: list[Subject], commitments: list[Subject], availability
     planned = [PlannedItem(s.kind, s.source_id, s.start, s.end, s.deadline, s.is_fixed) for s in everything]
     n = len(primary)
     found = []
-    for issue in validate_schedule(planned, availability):
+    for issue in validate_schedule(planned, availability, hard_availability=hard_availability):
         a, b = issue.item_index, issue.related_index
         if b is None:
             if a < n:

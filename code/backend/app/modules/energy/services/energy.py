@@ -1,21 +1,17 @@
 """Energy score calculation, history, daily summary, and explanation service functions.
 
-Persistence and Concurrency:
-- Upsert into energy_scores is idempotent on (user_id, target_date).
-  Re-calculating overwrites the stored daily score.
-  Documented decision: History-vs-overwrite per date is a pending team decision.
-- Query count is bounded and constant with respect to tasks, events, and sessions.
+Each new calculation appends an immutable result. A client key can replay it.
 """
 
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import APIError
@@ -30,12 +26,12 @@ from app.modules.energy.algorithms.energy.energy_calculator import (
     calculate_energy,
 )
 from app.modules.energy.algorithms.energy.workload_calculator import calculate_workload
+from app.modules.energy.algorithms.sleep.sleep_detector import calculate_duration_minutes
 from app.modules.energy.algorithms.sleep.sleep_quality import normalize_sleep_quality
 from app.modules.energy.models import (
     EnergyFeedback,
     EnergyScore,
     EnergyScoreRevision,
-    FocusSession,
     RecoveryPeriod,
     RecoveryStrategy,
     SleepQualityRating,
@@ -126,7 +122,7 @@ def to_energy_explanation_dict(row: EnergyScore) -> dict:
 
     base["components"] = components
     base["confidence_breakdown"] = confidence_breakdown
-    base["algorithm_version"] = _extract_algorithm_version(insights_json)
+    base["algorithm_version"] = _extract_algorithm_version(insights_json) or row.calculation_version
     return base
 
 
@@ -248,9 +244,26 @@ def get_current_energy(
     return {
         "score": None if is_insufficient else (float(row.score) if row.score is not None else None),
         "level": None if is_insufficient else (row.energy_level.title() if row.energy_level else None),
-        "confidence": None if is_insufficient else float(row.confidence),
+        "confidence": None if is_insufficient or row.confidence is None else float(row.confidence),
         "calculated_at": row.calculated_at,
     }
+
+
+def _score_for_key(
+    session: Session, user_id: UUID, calculation_key: UUID, target_date: date, timezone_name: str,
+) -> EnergyScore | None:
+    score = session.scalar(sa.select(EnergyScore).where(
+        EnergyScore.user_id == user_id, EnergyScore.calculation_key == calculation_key,
+    ))
+    if score is not None and (score.target_date != target_date or score.timezone != timezone_name):
+        raise APIError(409, "conflict", "The calculation key already belongs to another date or timezone")
+    return score
+
+
+def _lock_energy_score_writes(session: Session, user_id: UUID) -> None:
+    # Keep calculation from reading inputs that an erasure is about to remove.
+    key = sa.func.hashtextextended(f"energy-score-erasure:{user_id}", 0)
+    session.execute(sa.select(sa.func.pg_advisory_xact_lock(key)))
 
 
 def calculate_energy_for_date(
@@ -259,23 +272,22 @@ def calculate_energy_for_date(
     target_date: date,
     timezone_name: str,
     *,
+    calculation_key: UUID | None = None,
     now: datetime | None = None,
     retention_config: retention_service.RetentionConfig = retention_service.DEFAULT_RETENTION_CONFIG,
 ) -> dict:
-    """Calculate daily energy score and idempotently persist in energy_scores.
-
-    1. Validates target_date bounds against user's local today (today - 366d <= target_date <= today + 1d).
-    2. Runs opportunistic retention purge on old energy_score_revisions inside a savepoint.
-    3. Loads sleep session for sleep_date == target_date.
-    4. Loads tasks and events via scheduler adapter and runs calculate_workload.
-    5. Computes recovery via compute_recovery_for_day (read-only, no writes).
-    6. Calculates energy score using calculate_energy.
-    7. Upserts into energy_scores table (ON CONFLICT (user_id, target_date) DO UPDATE).
-    """
+    """Calculate and store a versioned result for a local wake-up date."""
     try:
         valid_zone = validate_timezone_name(timezone_name)
     except ValueError as exc:
         raise APIError(422, "invalid_request", str(exc)) from exc
+
+    if calculation_key is not None:
+        previous = _score_for_key(session, user_id, calculation_key, target_date, valid_zone)
+        if previous is not None:
+            return to_energy_score_dict(previous)
+    else:
+        calculation_key = uuid4()
 
     now_utc = retention_service.normalize_utc(now)
 
@@ -287,6 +299,7 @@ def calculate_energy_for_date(
     if target_date < local_today - timedelta(days=366):
         raise APIError(422, "invalid_request", "target_date cannot be older than 366 days")
 
+    _lock_energy_score_writes(session, user_id)
     retention_service.run_purge_safely(
         session,
         retention_service.purge_energy_score_revisions,
@@ -296,7 +309,10 @@ def calculate_energy_for_date(
     )
 
     # (1) Sleep factor
-    sleep_stmt = (
+    day_start_utc, day_end_utc = get_local_day_bounds(target_date, valid_zone)
+    wake_at = sa.func.coalesce(SleepSession.confirmed_end_at, SleepSession.end_time)
+    confirmed = SleepSession.status.in_(("confirmed", "corrected"))
+    sleep_row = session.execute(
         sa.select(SleepSession, SleepQualityRating.rating)
         .outerjoin(
             SleepQualityRating,
@@ -307,30 +323,28 @@ def calculate_energy_for_date(
         )
         .where(
             SleepSession.user_id == user_id,
-            SleepSession.sleep_date == target_date,
             SleepSession.status != "rejected",
+            wake_at >= day_start_utc,
+            wake_at < day_end_utc,
         )
-    )
-    sleep_row = session.execute(sleep_stmt).first()
+        .order_by(confirmed.desc(), wake_at.desc(), SleepSession.id.desc())
+        .limit(1)
+    ).first()
 
     sleep_input: SleepInput | None = None
+    sleep_session_id: UUID | None = None
     if sleep_row is not None:
         sess, rating = sleep_row
-        if sess.status == "confirmed":
+        if sess.status in ("confirmed", "corrected"):
             sleep_input = SleepInput(
-                duration_minutes=sess.duration_minutes,
+                duration_minutes=calculate_duration_minutes(sess.confirmed_start_at, sess.confirmed_end_at),
                 confirmed=True,
                 quality_rating=rating,
             )
+            sleep_session_id = sess.id
         elif sess.status == "pending_confirmation":
-            sleep_input = SleepInput(
-                duration_minutes=sess.duration_minutes,
-                confirmed=False,
-                quality_rating=None,
-            )
+            sleep_input = SleepInput(duration_minutes=sess.duration_minutes, confirmed=False)
 
-    # (2) Workload factor
-    day_start_utc, day_end_utc = get_local_day_bounds(target_date, valid_zone)
     workload_summary = _compute_workload_summary(
         session, user_id, target_date, day_start_utc, day_end_utc
     )
@@ -358,17 +372,10 @@ def calculate_energy_for_date(
 
     # (5) Prepare typed columns and structured JSON
     status = energy_result.status
-    if status == "ok":
-        score_val = Decimal(str(energy_result.score)) if energy_result.score is not None else None
-        energy_level_val = energy_result.level
-        confidence_val = float(energy_result.confidence) if energy_result.confidence is not None else 0.0
-    else:
-        score_val = None
-        energy_level_val = None
-        # Confidence column is NOT NULL in database; store 0.0 for insufficient_data
-        confidence_val = 0.0
+    score_val = Decimal(str(energy_result.score)) if energy_result.score is not None else None
+    energy_level_val = energy_result.level
+    confidence_val = energy_result.confidence
 
-    # Confirmed sleep only for sleep_duration_minutes
     if sleep_input is not None and sleep_input.confirmed:
         sleep_dur_min = sleep_input.duration_minutes
         sleep_rating = sleep_input.quality_rating
@@ -437,112 +444,31 @@ def calculate_energy_for_date(
     }
 
     # Upsert into energy_scores
-    upsert_stmt = (
+    input_snapshot = {
+        "sleep": asdict(sleep_input) if sleep_input is not None else None,
+        "workload": asdict(workload_summary),
+        "recovery": asdict(recovery_input) if recovery_input is not None else None,
+    }
+    explanation = " ".join(ins.message for ins in energy_result.insights) or "Energy score calculated from available inputs."
+    score_id = session.scalar(
         insert(EnergyScore)
         .values(
-            user_id=user_id,
-            target_date=target_date,
-            status=status,
-            score=score_val,
-            energy_level=energy_level_val,
-            confidence=confidence_val,
-            sleep_duration_minutes=sleep_dur_min,
-            sleep_quality_score=sleep_qual_score,
-            sleep_quality_rating=sleep_rating,
-            workload_score=workload_score_val,
-            workload_level=workload_level_val,
-            recovery_score=recovery_score_val,
-            recovery_level=recovery_level_val,
-            insights=insights_data,
-            calculated_at=now_utc,
+            user_id=user_id, target_date=target_date, timezone=valid_zone,
+            calculation_key=calculation_key, calculation_version=ALGORITHM_VERSION,
+            input_schema_version=1, input_snapshot=input_snapshot, explanation=explanation,
+            status=status, score=score_val, energy_level=energy_level_val, confidence=confidence_val,
+            sleep_session_id=sleep_session_id, sleep_duration_minutes=sleep_dur_min,
+            sleep_quality_score=sleep_qual_score, sleep_quality_rating=sleep_rating,
+            workload_score=workload_score_val, workload_level=workload_level_val,
+            recovery_score=recovery_score_val, recovery_level=recovery_level_val, insights=insights_data,
         )
-        .on_conflict_do_update(
-            constraint="uq_energy_scores_user_target_date",
-            set_={
-                "status": status,
-                "score": score_val,
-                "energy_level": energy_level_val,
-                "confidence": confidence_val,
-                "sleep_duration_minutes": sleep_dur_min,
-                "sleep_quality_score": sleep_qual_score,
-                "sleep_quality_rating": sleep_rating,
-                "workload_score": workload_score_val,
-                "workload_level": workload_level_val,
-                "recovery_score": recovery_score_val,
-                "recovery_level": recovery_level_val,
-                "insights": insights_data,
-                "calculated_at": now_utc,
-            },
-        )
+        .on_conflict_do_nothing(constraint="uq_energy_scores_calculation")
         .returning(EnergyScore.id)
     )
-
-    score_id = session.scalar(upsert_stmt)
-    session.flush()
-
-    # The upsert on energy_scores row-locks (user_id, target_date) until commit,
-    # so the revision check and insert that follow are serialized per day.
-    # Compare against the algorithm result values (e.g. confidence=None when
-    # insufficient_data), NOT the stored energy_scores columns (confidence=0.0).
-    rev_confidence_val = (
-        float(energy_result.confidence)
-        if status == "ok" and energy_result.confidence is not None
-        else None
-    )
-    try:
-        with session.begin_nested():
-            latest_rev = session.execute(
-                sa.select(
-                    EnergyScoreRevision.status,
-                    EnergyScoreRevision.score,
-                    EnergyScoreRevision.energy_level,
-                    EnergyScoreRevision.confidence,
-                    EnergyScoreRevision.algorithm_version,
-                )
-                .where(
-                    EnergyScoreRevision.user_id == user_id,
-                    EnergyScoreRevision.target_date == target_date,
-                )
-                .order_by(
-                    EnergyScoreRevision.calculated_at.desc(),
-                    EnergyScoreRevision.id.desc(),
-                )
-                .limit(1)
-            ).first()
-
-            should_insert_rev = latest_rev is None or (
-                latest_rev.status != status
-                or latest_rev.score != score_val
-                or latest_rev.energy_level != energy_level_val
-                or latest_rev.confidence != rev_confidence_val
-                or latest_rev.algorithm_version != ALGORITHM_VERSION
-            )
-            if should_insert_rev:
-                session.add(
-                    EnergyScoreRevision(
-                        user_id=user_id,
-                        target_date=target_date,
-                        status=status,
-                        score=score_val,
-                        energy_level=energy_level_val,
-                        confidence=rev_confidence_val,
-                        algorithm_version=ALGORITHM_VERSION,
-                        result=insights_data,
-                        calculated_at=now_utc,
-                    )
-                )
-                session.flush()
-    except IntegrityError:
-        # Savepoint rolled back; never fail the request on revision conflict.
-        pass
-
-    row = session.scalar(
-        sa.select(EnergyScore).where(
-            EnergyScore.id == score_id,
-            EnergyScore.user_id == user_id,
-        )
-    )
-    session.refresh(row)
+    if score_id is None:
+        row = _score_for_key(session, user_id, calculation_key, target_date, valid_zone)
+    else:
+        row = session.get(EnergyScore, score_id)
     return to_energy_score_dict(row)
 
 
@@ -642,7 +568,7 @@ def get_daily_summary(
         sa.select(EnergyScore).where(
             EnergyScore.user_id == user_id,
             EnergyScore.target_date == target_date,
-        )
+        ).order_by(EnergyScore.calculated_at.desc(), EnergyScore.id.desc()).limit(1)
     )
     score_dict = to_energy_score_dict(score_row) if score_row is not None else None
 
@@ -667,7 +593,9 @@ def get_daily_summary(
         s_row, q_rating = sleep_res
         sleep_summary = {
             "status": s_row.status,
-            "duration_minutes": s_row.duration_minutes,
+            "duration_minutes": calculate_duration_minutes(
+                s_row.confirmed_start_at or s_row.start_time, s_row.confirmed_end_at or s_row.end_time,
+            ),
             "quality_rating": q_rating,
             "quality_score": (
                 normalize_sleep_quality(q_rating) if q_rating is not None else None
@@ -699,9 +627,7 @@ def get_daily_summary(
 ERASE_MODEL_ORDER = (
     EnergyFeedback,
     EnergyScoreRevision,
-    EnergyScore,
     RecoveryPeriod,
-    FocusSession,
     RecoveryStrategy,
     SleepQualityRating,
     SleepUsageSignal,
@@ -723,7 +649,7 @@ def _to_energy_feedback_dict(row: EnergyFeedback) -> dict:
     }
 
 
-def _to_energy_revision_dict(row: EnergyScoreRevision) -> dict:
+def _to_energy_revision_dict(row: sa.Row) -> dict:
     is_insufficient = row.status == "insufficient_data"
     return {
         "id": row.id,
@@ -738,8 +664,10 @@ def _to_energy_revision_dict(row: EnergyScoreRevision) -> dict:
 
 
 def erase_energy_data(session: Session, user_id: UUID) -> dict:
-    """Delete all caller-owned rows across the 10 energy tables in FK-safe order within one transaction."""
-    deleted: dict[str, int] = {}
+    """Erase mutable Energy data and schedule the caller's existing scores for purge."""
+    _lock_energy_score_writes(session, user_id)
+    retained = ["energy_scores", "focus_sessions"]
+    deleted = dict.fromkeys(retained, 0)
     for model in ERASE_MODEL_ORDER:
         result = session.execute(
             sa.delete(model)
@@ -747,8 +675,14 @@ def erase_energy_data(session: Session, user_id: UUID) -> dict:
             .execution_options(synchronize_session=False)
         )
         deleted[model.__tablename__] = int(result.rowcount or 0)
+    session.execute(
+        sa.update(EnergyScore)
+        .where(EnergyScore.user_id == user_id, EnergyScore.erase_after.is_(None))
+        .values(erase_after=sa.func.statement_timestamp() + sa.text("INTERVAL '720 hours'"))
+        .execution_options(synchronize_session=False)
+    )
     session.flush()
-    return {"deleted": deleted}
+    return {"deleted": deleted, "retained": retained}
 
 
 def upsert_energy_feedback(
@@ -763,12 +697,12 @@ def upsert_energy_feedback(
             EnergyScore.user_id == user_id,
             EnergyScore.target_date == target_date,
             EnergyScore.status == "ok",
-        )
+        ).order_by(EnergyScore.calculated_at.desc(), EnergyScore.id.desc()).limit(1)
     )
     if score_row is None:
         raise APIError(404, "not_found", "Calculated energy score not found for target_date")
 
-    algorithm_version = _extract_algorithm_version(score_row.insights)
+    algorithm_version = (_extract_algorithm_version(score_row.insights) or score_row.calculation_version)[:40]
     stmt = (
         insert(EnergyFeedback)
         .values(
@@ -850,20 +784,23 @@ def list_energy_revisions(
     offset: int = 0,
 ) -> dict:
     """List caller's energy score revisions, newest first, optionally filtered by target_date."""
-    query = sa.select(EnergyScoreRevision).where(EnergyScoreRevision.user_id == user_id)
+    fields = ("id", "target_date", "status", "score", "energy_level", "confidence", "calculated_at")
+    legacy = sa.select(
+        *(getattr(EnergyScoreRevision, field) for field in fields),
+        EnergyScoreRevision.algorithm_version,
+    ).where(EnergyScoreRevision.user_id == user_id)
+    scores = sa.select(
+        *(getattr(EnergyScore, field) for field in fields),
+        EnergyScore.calculation_version.label("algorithm_version"),
+    ).where(EnergyScore.user_id == user_id, EnergyScore.calculation_version != "legacy_unversioned")
+    revisions = legacy.union_all(scores).subquery()
+    query = sa.select(revisions)
     if target_date is not None:
-        query = query.where(EnergyScoreRevision.target_date == target_date)
-
-    query = (
-        query.order_by(
-            EnergyScoreRevision.target_date.desc(),
-            EnergyScoreRevision.calculated_at.desc(),
-            EnergyScoreRevision.id.desc(),
-        )
-        .limit(limit + 1)
-        .offset(offset)
-    )
-    rows = session.scalars(query).all()
+        query = query.where(revisions.c.target_date == target_date)
+    rows = session.execute(
+        query.order_by(revisions.c.target_date.desc(), revisions.c.calculated_at.desc(), revisions.c.id.desc())
+        .limit(limit + 1).offset(offset)
+    ).all()
     items = [_to_energy_revision_dict(row) for row in rows[:limit]]
     return {
         "items": items,

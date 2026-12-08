@@ -60,7 +60,7 @@ Public endpoints: health, register, verify-otp, resend-otp, login, refresh. All 
 | POST | `/energy/feedback` | `{"target_date":"2026-11-22","felt_energy":4}` | 200 EnergyFeedbackRead; 404 if no `ok` score for date |
 | GET | `/energy/feedback` | `?limit=50&offset=0&date_from=2026-11-01` | 200 Page of EnergyFeedbackRead; newest target_date first |
 | GET | `/energy/revisions` | `?target_date=2026-11-22&limit=50&offset=0` | 200 Page of EnergyScoreRevisionRead; newest first |
-| POST | `/energy/data/erase` | `{"confirm":"DELETE_ENERGY_DATA"}` | 200 `{"deleted":{table:count}}`; idempotent erase of all 10 energy tables |
+| POST | `/energy/data/erase` | `{"confirm":"DELETE_ENERGY_DATA"}` | 200 with deletion counts and the retained table names |
 
 ## Authentication example
 
@@ -222,7 +222,7 @@ Validation and rules for sessions:
 - Server sets `source='manual'`, `status='confirmed'`, and `confidence=1.0`.
 - 409 is returned on duplicate interval (`user_id, start_time, end_time`) or if a non-rejected session already exists for that `sleep_date`.
 - Rejecting a session frees its `sleep_date` so a new session can be recorded for that date.
-- Confirm/edit (`PATCH /energy/sleep/sessions/{id}/confirm`) accepts `{"status": "confirmed"|"rejected", optional start_time, end_time, timezone}`. Corrections are only permitted with `status="confirmed"`. Recomputes duration and `sleep_date`. Valid transitions: `pending_confirmation -> confirmed|rejected`, `confirmed -> confirmed` (edit). Any transition from `rejected` or `confirmed -> rejected` returns 409.
+- Confirm/edit (`PATCH /energy/sleep/sessions/{id}/confirm`) accepts `confirmed` or `rejected` with optional `start_time`, `end_time`, and `timezone` on confirmation. Editing an Android estimate returns status `corrected` and preserves the original estimate and detector version. The returned duration and sleep date follow the confirmed timestamps and timezone. A rejected session can be rejected again, and trying to confirm it returns 409. A confirmed or corrected session cannot be rejected.
 - Hard delete (`DELETE /energy/sleep/sessions/{id}`) returns 204 and cascade deletes any associated quality ratings.
 
 Quality rating (`POST /energy/sleep/sessions/{id}/quality`):
@@ -245,7 +245,7 @@ SleepQualityRead response:
 
 Validation and rules for quality:
 - `rating` must be a strict integer between 1 and 5. Booleans, floats, strings, 0, and numbers > 5 are rejected with 422.
-- Session must be `status='confirmed'`; rating a pending or rejected session returns 409.
+- Session must be `confirmed` or `corrected`. Rating a pending or rejected session returns 409.
 - Submitting a second rating returns 409. Use `PATCH /energy/sleep/sessions/{id}/quality` to update an existing rating.
 - Quality score is normalized to {0.0, 25.0, 50.0, 75.0, 100.0} via `normalize_sleep_quality`.
 - The database `notes` column is not exposed in any API contract.
@@ -259,9 +259,10 @@ Signals sync request (`POST /energy/sleep/signals/sync`):
 ```json
 {
   "timezone": "Africa/Cairo",
+  "device_id": "00000000-0000-4000-8000-000000000001",
   "screen_events": [
-    {"event_type": "SCREEN_NON_INTERACTIVE", "timestamp": "2026-11-20T21:30:00Z"},
-    {"event_type": "SCREEN_INTERACTIVE", "timestamp": "2026-11-21T05:30:00Z"}
+    {"event_type": "SCREEN_NON_INTERACTIVE", "timestamp": "2026-11-20T21:30:00Z", "client_event_id": "00000000-0000-4000-8000-000000000002"},
+    {"event_type": "SCREEN_INTERACTIVE", "timestamp": "2026-11-21T05:30:00Z", "client_event_id": "00000000-0000-4000-8000-000000000003"}
   ],
   "date": "2026-11-21"
 }
@@ -277,8 +278,8 @@ Validation and rules for signals sync:
 - `event_type` is restricted to the privacy whitelist: `SCREEN_INTERACTIVE`, `SCREEN_NON_INTERACTIVE`, `KEYGUARD_SHOWN`, `KEYGUARD_HIDDEN`. All other values or application identifiers are rejected with 422.
 - `screen_events` must contain between 1 and 5000 items. Empty lists or >5000 items are rejected with 422.
 - `timestamp` must be timezone-aware. Timestamps in the future (>5 minutes clock skew) or older than 14 days (aligned with the provisional `signal_max_age` retention window) are rejected with 422.
-- Payload events are deduplicated after converting timestamps to UTC so identical instants with different timezone offsets are treated as duplicates.
-- Signals are inserted in a single bulk operation with `ON CONFLICT (user_id, event_type, event_timestamp) DO NOTHING`. Signals are stored with `session_id=null`.
+- Retry with the same `device_id` and `client_event_id` per signal. The server normalizes event times to UTC and returns 409 if a client event ID for that device is reused with a different type or instant.
+- Older clients can omit the IDs. The server supplies a user-scoped device ID and derives the event ID from the event type and UTC instant. New signals are stored with `session_id=null`.
 
 Sleep estimate request (`POST /energy/sleep/estimate`):
 
@@ -415,7 +416,7 @@ Energy calculation (`POST /energy/calculate`):
 
 Request:
 ```json
-{"target_date":"2026-11-22","timezone":"Africa/Cairo"}
+{"target_date":"2026-11-22","timezone":"Africa/Cairo","calculation_key":"00000000-0000-4000-8000-000000000001"}
 ```
 
 Response (`EnergyScoreRead`):
@@ -503,11 +504,11 @@ Architecture and Scheduler Coupling:
 - Scheduler coupling is isolated strictly to `app/modules/energy/services/scheduler_adapter.py`.
 - It executes only SELECT queries with verified owner filtering on `tasks` and `events`. Titles, locations, and personal text are never read into energy objects.
 - `FIXED` tasks overlapping the local day are converted to clipped intervals and unioned with calendar event intervals so overlapping time is never double-counted (`fixed_event_duration` includes both calendar events and `FIXED` tasks).
-- `FLEXIBLE` tasks count only when their deadline falls within the local day window (`total_task_duration` and `completed_task_duration` cover `FLEXIBLE` tasks only).
+- `FLEXIBLE` tasks count only when their deadline falls within the local day window. `total_task_duration` preserves the full task estimate, including estimates longer than a day.
 - Workload `available_minutes` is derived from the user's active `sleep_schedule` when `target_date`'s weekday is in `repeat_days` (`clamp(1440 - sleep_window_minutes, 600, 1200)`), falling back to `960`.
-- WEEKLY events are prefiltered in SQL using recurrence columns and expanded deterministically in the event's timezone with `fold=0` (nonexistent times shift forward; ambiguous times choose first occurrence).
+- WEEKLY events expand in the event's timezone. Occurrences with nonexistent or ambiguous endpoints are skipped, matching Scheduler.
 - Row reading is capped (limit+1). If tasks or events exceed limit, the workload factor is treated as unavailable with insight `WORKLOAD_TRUNCATED`.
-- Upsert into `energy_scores` is idempotent on `(user_id, target_date)` (`DO UPDATE`) and stores `algorithm_version` in `insights` JSON; significant result/version changes are also recorded in append-only `energy_score_revisions`.
+- Each calculation appends a score with its calculation version, timezone, input snapshot and explanation. Supply the optional `calculation_key` to retry the same date and timezone without adding a score. Reusing the key for a different date or timezone returns 409.
 
 ## Energy feedback, revisions, retention, and data erasure
 
@@ -560,7 +561,7 @@ Query parameters: optional `target_date`, `limit` (1–100, default 50), `offset
   "has_more": false
 }
 ```
-When `status == "insufficient_data"`, `energy_score`, `energy_level`, and `confidence` are `null`.
+Results combine calculation versions with legacy revision records. When `status == "insufficient_data"`, `energy_score`, `energy_level`, and `confidence` are `null`.
 
 ### Energy data erasure (`POST /energy/data/erase`)
 
@@ -575,22 +576,23 @@ Response (HTTP 200):
   "deleted": {
     "energy_feedback": 1,
     "energy_score_revisions": 2,
-    "energy_scores": 1,
+    "energy_scores": 0,
     "recovery_periods": 3,
-    "focus_sessions": 4,
+    "focus_sessions": 0,
     "recovery_strategies": 1,
     "sleep_quality_ratings": 1,
     "sleep_usage_signals": 12,
     "sleep_sessions": 1,
     "sleep_schedules": 1
-  }
+  },
+  "retained": ["energy_scores", "focus_sessions"]
 }
 ```
 
 Rules and client obligations:
-- Deletes only the caller's rows across all 10 energy tables in FK-safe order inside one transaction, and is idempotent (a second call returns `0` for every table).
-- Never deletes `tasks`, `events`, `profiles`, or `user_preferences`.
-- Account deletion already cascades automatically through `auth.users` → `public.profiles` → all 10 energy tables (`ON DELETE CASCADE`).
+- Deletes the caller's mutable Energy records in one transaction and gives existing scores a deletion deadline 30 days after the request. Repeating erasure keeps the existing deadlines. Scores calculated afterward receive a deadline only if the user erases again.
+- The `retained` list identifies Energy scores during the grace period and Attention-owned focus sessions. The maintenance job purges a score when its deadline is reached. Decision history retains its snapshot and clears its source reference when the score is removed. Distraction records remain associated with their focus sessions.
+- Whole-account deletion follows the existing cascade from `auth.users` through `public.profiles`.
 - **Mobile client requirement**: after calling `POST /energy/data/erase`, the mobile app must cancel any scheduled local alarms/reminders (bedtime/wake alarms) and clear locally cached sleep/energy data.
 
 ### Opportunistic retention rules (PROVISIONAL)
@@ -598,8 +600,8 @@ Rules and client obligations:
 Configured in `app/modules/energy/services/retention.py` (`RetentionConfig`, **PROVISIONAL**):
 - **`sleep_usage_signals`** (runs inside a savepoint at the start of `POST /energy/sleep/signals/sync` and `POST /energy/sleep/estimate`, deleting at most `20,000` caller rows per call):
   - **(a)** `event_timestamp < now - 14 days` (`signal_max_age = 14 days`, also enforced as the 422 lower bound on sync timestamps and estimate `target_date`), OR
-  - **(b)** linked via `(user_id, session_id)` to a `sleep_sessions` row with `status IN ('confirmed', 'rejected')` and `updated_at < now - 48 hours` (`linked_signal_max_age = 48 hours`).
-- **`energy_score_revisions`** (runs inside a savepoint at `POST /energy/calculate`):
+  - **(b)** linked via `(user_id, session_id)` to a `sleep_sessions` row with `status IN ('confirmed', 'corrected', 'rejected')` and `updated_at < now - 48 hours` (`linked_signal_max_age = 48 hours`).
+- **Legacy `energy_score_revisions`** (runs inside a savepoint at `POST /energy/calculate`):
   - deletes caller revisions with `calculated_at < now - 90 days` (`revision_max_age = 90 days`, bounded to `20,000` rows per call).
 - Housekeeping failures inside the savepoint log only the exception class name at `WARNING` level and never abort the main request.
 
@@ -623,7 +625,7 @@ SELECT cron.schedule(
         WHERE s.event_timestamp < now() - interval '14 days'
            OR (
                sess.user_id = s.user_id
-               AND sess.status IN ('confirmed', 'rejected')
+               AND sess.status IN ('confirmed', 'corrected', 'rejected')
                AND sess.updated_at < now() - interval '48 hours'
            )
         ORDER BY s.event_timestamp ASC, s.id ASC

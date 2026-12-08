@@ -47,22 +47,24 @@ def detect_deadline_violations(items: list[PlannedItem]) -> list[ValidationIssue
             if item.kind == "TASK" and item.deadline is not None and item.end > item.deadline]
 
 
-def detect_availability_violations(items: list[PlannedItem], availability: list[Interval]) -> list[ValidationIssue]:
+def detect_availability_violations(items: list[PlannedItem], availability: list[Interval], *,
+                                   hard_availability: bool = False) -> list[ValidationIssue]:
     free = availability  # not merged: a placement must fit inside a single availability window
     issues = []
     for index, item in enumerate(items):
         if item.kind != "TASK" or item.is_fixed:
             continue
         if not any(slot.start <= item.start and item.end <= slot.end for slot in free):
-            issues.append(ValidationIssue("WARNING", "OUTSIDE_AVAILABILITY",
+            issues.append(ValidationIssue("ERROR" if hard_availability else "WARNING", "OUTSIDE_AVAILABILITY",
                                           "The task is not fully inside the user's availability", index))
     return issues
 
 
-def validate_schedule(items: list[PlannedItem], availability: list[Interval] | None = None) -> list[ValidationIssue]:
+def validate_schedule(items: list[PlannedItem], availability: list[Interval] | None = None, *,
+                      hard_availability: bool = False) -> list[ValidationIssue]:
     issues = detect_overlaps(items) + detect_deadline_violations(items)
     if availability is not None:
-        issues += detect_availability_violations(items, availability)
+        issues += detect_availability_violations(items, availability, hard_availability=hard_availability)
     return issues
 
 

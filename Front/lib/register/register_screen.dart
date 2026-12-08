@@ -11,7 +11,10 @@ import '../theme/app_theme.dart';
 //  RegisterScreen
 // ─────────────────────────────────────────────
 class RegisterScreen extends StatefulWidget {
-  const RegisterScreen({super.key});
+  const RegisterScreen({super.key, this.authService, this.onAuthenticated});
+
+  final AuthService? authService;
+  final ValueChanged<AuthResult>? onAuthenticated;
 
   @override
   State<RegisterScreen> createState() => _RegisterScreenState();
@@ -23,7 +26,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmController = TextEditingController();
-  final AuthService _authService = AuthService(
+  late final AuthService _authService = widget.authService ?? AuthService(
     baseUrl: 'http://10.0.2.2:8000/api/v1',
   );
 
@@ -120,8 +123,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
     FocusScope.of(context).unfocus();
     setState(() => _isSubmitting = true);
 
+    final email = _emailController.text.trim();
     final result = await _authService.register(
-      email: _emailController.text,
+      email: email,
       password: _passwordController.text,
       fullName: _nameController.text,
     );
@@ -130,7 +134,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
     setState(() => _isSubmitting = false);
 
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(result.message)),
+      SnackBar(
+        content: Text(result.message),
+        action: result.errorCode == 'email_already_registered'
+            ? SnackBarAction(label: 'Verify email', onPressed: () => _openOtp(email, resumed: true))
+            : null,
+      ),
     );
 
     if (!result.success) {
@@ -138,17 +147,22 @@ class _RegisterScreenState extends State<RegisterScreen> {
     }
 
     if (result.confirmationRequired) {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => OtpScreen(
-            email: _emailController.text.trim(),
-            authService: _authService,
-          ),
-        ),
-      );
-    } else {
-      // Session is active and ready for post-registration navigation
+      _openOtp(email);
+    } else if (result.hasSession) {
+      widget.onAuthenticated?.call(result);
     }
+  }
+
+  void _openOtp(String email, {bool resumed = false}) {
+    if (!mounted) return;
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => OtpScreen(
+        email: email,
+        authService: _authService,
+        onAuthenticated: widget.onAuthenticated,
+        skipInitialResendCooldown: resumed,
+      ),
+    ));
   }
 
   @override
@@ -526,7 +540,10 @@ class _RegisterScreenState extends State<RegisterScreen> {
                           } else {
                             Navigator.of(context).pushReplacement(
                               MaterialPageRoute(
-                                builder: (_) => const LoginScreen(),
+                                builder: (_) => LoginScreen(
+                                  authService: _authService,
+                                  onAuthenticated: widget.onAuthenticated,
+                                ),
                               ),
                             );
                           }

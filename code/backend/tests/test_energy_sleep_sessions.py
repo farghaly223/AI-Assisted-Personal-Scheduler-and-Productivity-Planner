@@ -277,9 +277,9 @@ def test_pending_confirmation_list_and_get_session(energy_api):
         conn.execute(
             sa.text("""
                 INSERT INTO public.sleep_sessions
-                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status)
+                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status, detection_version)
                 VALUES
-                    (:user_id, '2026-11-14', '2026-11-14 00:00:00+00', '2026-11-14 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation')
+                    (:user_id, '2026-11-14', '2026-11-14 00:00:00+00', '2026-11-14 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation', 'test-detector')
             """),
             {"user_id": user_id},
         )
@@ -311,9 +311,9 @@ def test_confirm_reject_and_transitions(energy_api):
         result = conn.execute(
             sa.text("""
                 INSERT INTO public.sleep_sessions
-                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status)
+                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status, detection_version)
                 VALUES
-                    (:user_id, '2026-11-15', '2026-11-15 00:00:00+00', '2026-11-15 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation')
+                    (:user_id, '2026-11-15', '2026-11-15 00:00:00+00', '2026-11-15 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation', 'test-detector')
                 RETURNING id
             """),
             {"user_id": user_id},
@@ -329,7 +329,7 @@ def test_confirm_reject_and_transitions(energy_api):
     )
     assert res_confirm.status_code == 200
     c_data = res_confirm.json()
-    assert c_data["status"] == "confirmed"
+    assert c_data["status"] == "corrected"
     assert c_data["duration_minutes"] == 360  # 01:00 to 07:00
     assert c_data["source"] == "android_usage"
     assert c_data["confidence"] == 0.85
@@ -343,6 +343,19 @@ def test_confirm_reject_and_transitions(energy_api):
     assert res_tz_edit.status_code == 200
     assert res_tz_edit.json()["timezone"] == "Asia/Tokyo"
     assert res_tz_edit.json()["sleep_date"] == "2026-11-15"
+    with energy_api.database.admin.connect() as conn:
+        row = conn.execute(sa.text("""
+            SELECT start_time, timezone, confirmed_start_at, confirmed_timezone, confirmation_method, confirmed_at
+            FROM public.sleep_sessions WHERE id=:id
+        """), {"id": session_id}).one()
+    assert row.start_time.astimezone(timezone.utc).hour == 0 and row.timezone == "UTC"
+    assert row.confirmed_start_at.astimezone(timezone.utc).hour == 1 and row.confirmed_timezone == "Asia/Tokyo"
+    assert row.confirmation_method == "USER_CORRECTED"
+    replay = energy_api.client.patch(
+        f"/api/v1/energy/sleep/sessions/{session_id}/confirm",
+        headers=energy_api.headers, json={"status": "confirmed", "timezone": "Asia/Tokyo"},
+    )
+    assert replay.json() == res_tz_edit.json()
 
     # Transition confirmed -> rejected is forbidden (409)
     res_illegal_reject = energy_api.client.patch(
@@ -357,9 +370,9 @@ def test_confirm_reject_and_transitions(energy_api):
         result = conn.execute(
             sa.text("""
                 INSERT INTO public.sleep_sessions
-                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status)
+                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status, detection_version)
                 VALUES
-                    (:user_id, '2026-11-16', '2026-11-16 00:00:00+00', '2026-11-16 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation')
+                    (:user_id, '2026-11-16', '2026-11-16 00:00:00+00', '2026-11-16 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation', 'test-detector')
                 RETURNING id
             """),
             {"user_id": user_id},
@@ -400,9 +413,9 @@ def test_rejected_session_frees_sleep_date_for_new_session(energy_api):
         result = conn.execute(
             sa.text("""
                 INSERT INTO public.sleep_sessions
-                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status)
+                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status, detection_version)
                 VALUES
-                    (:user_id, '2026-11-17', '2026-11-17 00:00:00+00', '2026-11-17 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'rejected')
+                    (:user_id, '2026-11-17', '2026-11-17 00:00:00+00', '2026-11-17 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'rejected', 'test-detector')
                 RETURNING id
             """),
             {"user_id": user_id},
@@ -442,9 +455,9 @@ def test_confirm_colliding_pending_session_returns_409(energy_api):
         result = conn.execute(
             sa.text("""
                 INSERT INTO public.sleep_sessions
-                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status)
+                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status, detection_version)
                 VALUES
-                    (:user_id, '2026-11-19', '2026-11-19T00:00:00+00', '2026-11-19T07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation')
+                    (:user_id, '2026-11-19', '2026-11-19T00:00:00+00', '2026-11-19T07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation', 'test-detector')
                 RETURNING id
             """),
             {"user_id": user_id},
@@ -529,9 +542,9 @@ def test_sleep_quality_crud_and_validations(energy_api):
         result = conn.execute(
             sa.text("""
                 INSERT INTO public.sleep_sessions
-                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status)
+                    (user_id, sleep_date, start_time, end_time, duration_minutes, timezone, source, confidence, status, detection_version)
                 VALUES
-                    (:user_id, '2026-11-21', '2026-11-21 00:00:00+00', '2026-11-21 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation')
+                    (:user_id, '2026-11-21', '2026-11-21 00:00:00+00', '2026-11-21 07:00:00+00', 420, 'UTC', 'android_usage', 0.85, 'pending_confirmation', 'test-detector')
                 RETURNING id
             """),
             {"user_id": user_id},

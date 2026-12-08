@@ -75,16 +75,48 @@ def _plan_split(windows: list[Interval], duration: int, min_session: int | None)
     for window in windows:
         if remaining == 0:
             break
-        chunk = min(remaining, window.minutes)
+        start = max(window.start, chosen[-1][1]) if chosen else window.start
+        available = int((window.end - start).total_seconds() // 60)
+        chunk = min(remaining, available)
         if chunk < remaining:
             left = remaining - chunk
             if left < minimum:
                 chunk = remaining - minimum  # keep the last session long enough
             if chunk < minimum:
                 continue  # this window is too small to be a valid session
+        chosen.append((start, start + timedelta(minutes=chunk)))
+        remaining -= chunk
+    if remaining == 0:
+        return chosen
+
+    # Retry with disjoint slots. Reserve overlaps from the end if clipping
+    # from the start leaves a later window too short for a minimum session.
+    minimum_duration = timedelta(minutes=minimum)
+    for from_end in (False, True):
+        candidates: list[Interval] = []
+        for window in reversed(windows) if from_end else windows:
+            start, end = window.start, window.end
+            if candidates:
+                if from_end:
+                    end = min(end, candidates[-1].start)
+                else:
+                    start = max(start, candidates[-1].end)
+            if end - start >= minimum_duration:
+                candidates.append(Interval(start, end))
+        selected = sorted(candidates, key=lambda slot: (-slot.minutes, slot.start))[:duration // minimum]
+        if sum(slot.minutes for slot in selected) >= duration:
+            break
+    else:
+        return None
+
+    chosen = []
+    remaining = duration
+    for index, window in enumerate(sorted(selected, key=lambda slot: slot.start), start=1):
+        reserved = minimum * (len(selected) - index)
+        chunk = min(window.minutes, remaining - reserved)
         chosen.append((window.start, window.start + timedelta(minutes=chunk)))
         remaining -= chunk
-    return chosen if remaining == 0 else None
+    return chosen
 
 
 def allocate_tasks_to_slots(tasks: list[TaskToSchedule], free_slots: list[Interval]) -> AllocationResult:

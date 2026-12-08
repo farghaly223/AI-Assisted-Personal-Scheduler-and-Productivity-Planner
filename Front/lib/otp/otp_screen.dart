@@ -47,8 +47,10 @@ class OtpScreen extends StatefulWidget {
     this.onChangeEmail,
     this.onBack,
     this.onVerified,
+    this.onAuthenticated,
     this.codeExpirationDuration = const Duration(minutes: 5),
     this.resendCooldownDuration = const Duration(seconds: 45),
+    this.skipInitialResendCooldown = false,
   });
 
   /// Email address to which the 6-digit verification code was sent.
@@ -74,12 +76,14 @@ class OtpScreen extends StatefulWidget {
 
   /// Optional hook invoked after [onVerify] returns `success: true`.
   final VoidCallback? onVerified;
+  final ValueChanged<AuthResult>? onAuthenticated;
 
   /// Total lifetime of the issued OTP code.
   final Duration codeExpirationDuration;
 
   /// Wait duration before the user can trigger a resend.
   final Duration resendCooldownDuration;
+  final bool skipInitialResendCooldown;
 
   @override
   State<OtpScreen> createState() => _OtpScreenState();
@@ -120,7 +124,11 @@ class _OtpScreenState extends State<OtpScreen> {
     });
 
     _startExpiryTimer();
-    _startResendTimer();
+    if (widget.skipInitialResendCooldown) {
+      _resendRemainingSeconds = 0;
+    } else {
+      _startResendTimer();
+    }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -329,10 +337,11 @@ class _OtpScreenState extends State<OtpScreen> {
 
     try {
       final ({bool success, String message}) result;
+      AuthResult? authResult;
       if (widget.onVerify != null) {
         result = await widget.onVerify!(_currentCode);
       } else {
-        final authResult = await _authService.verifySignupOtp(
+        authResult = await _authService.verifySignupOtp(
           email: widget.email,
           token: _currentCode,
         );
@@ -349,11 +358,16 @@ class _OtpScreenState extends State<OtpScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(confirmationMessage)),
         );
-        if (widget.onVerified != null) {
+        if (authResult?.hasSession == true && widget.onAuthenticated != null) {
+          widget.onAuthenticated!(authResult!);
+        } else if (widget.onVerified != null) {
           widget.onVerified!();
         } else {
           Navigator.of(context).pushAndRemoveUntil(
-            MaterialPageRoute(builder: (_) => const LoginScreen()),
+            MaterialPageRoute(builder: (_) => LoginScreen(
+              authService: _authService,
+              onAuthenticated: widget.onAuthenticated,
+            )),
             (route) => false,
           );
         }

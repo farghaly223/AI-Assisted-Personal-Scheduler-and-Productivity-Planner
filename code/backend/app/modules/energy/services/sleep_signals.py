@@ -1,7 +1,7 @@
 """Screen signals sync and sleep candidate estimation service functions."""
 
 from datetime import date, datetime, timedelta, timezone
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
@@ -28,6 +28,9 @@ from app.modules.energy.models import (
 from app.modules.energy.schemas import SignalSyncRequest, SleepEstimateRequest
 from app.modules.energy.services import retention as retention_service
 from app.modules.energy.services.sleep_sessions import _map_integrity_error, _to_session_dict
+
+
+DETECTOR_VERSION = "sleep-detector-v1"
 
 
 def sync_screen_signals(
@@ -59,11 +62,17 @@ def sync_screen_signals(
         if ts < past_limit:
             raise APIError(422, "invalid_request", f"Timestamp cannot be older than {max_age_days} days")
 
-    # 2. Deduplicate payload events AFTER converting timestamps to UTC
-    unique_events: dict[tuple[str, datetime], None] = {}
-    for ev in payload.screen_events:
-        ts_utc = ev.timestamp.astimezone(timezone.utc)
-        unique_events[(ev.event_type, ts_utc)] = None
+    device_id = payload.device_id or user_id
+    events: dict[UUID, tuple[str, datetime]] = {}
+    without_client_key: dict[UUID, tuple[str, datetime]] = {}
+    for event in payload.screen_events:
+        contents = (event.event_type, event.timestamp.astimezone(timezone.utc))
+        key = event.client_event_id or uuid5(NAMESPACE_URL, f"dayli:sleep:{contents[0]}:{contents[1].isoformat()}")
+        if key in events and events[key] != contents:
+            raise APIError(409, "conflict", "The client event ID already identifies a different event")
+        events[key] = contents
+        if event.client_event_id is None:
+            without_client_key[key] = contents
 
     # 3. Opportunistic retention purge (isolated in savepoint; never breaks sync)
     retention_service.run_purge_safely(
@@ -74,34 +83,48 @@ def sync_screen_signals(
         config=retention_config,
     )
 
+    if without_client_key:
+        # Older records were migrated using their database IDs as client keys.
+        existing_events = set(session.execute(
+            sa.select(SleepUsageSignal.event_type, SleepUsageSignal.event_timestamp).where(
+                SleepUsageSignal.user_id == user_id,
+                SleepUsageSignal.device_id == device_id,
+                SleepUsageSignal.client_event_id == SleepUsageSignal.id,
+                sa.tuple_(SleepUsageSignal.event_type, SleepUsageSignal.event_timestamp).in_(
+                    list(without_client_key.values())
+                ),
+            )
+        ).all())
+        for key, contents in without_client_key.items():
+            if contents in existing_events:
+                events.pop(key)
+
     received = len(payload.screen_events)
-    if not unique_events:
+    if not events:
         return {"received": received, "inserted": 0, "duplicates": received}
 
-    # 4. Single bulk insert with ON CONFLICT DO NOTHING
     stmt = (
         insert(SleepUsageSignal)
         .values([
-            {
-                "user_id": user_id,
-                "event_type": etype,
-                "event_timestamp": ts_utc,
-                "session_id": None,
-            }
-            for (etype, ts_utc) in unique_events.keys()
+            {"user_id": user_id, "device_id": device_id, "client_event_id": key,
+             "event_type": event_type, "event_timestamp": timestamp}
+            for key, (event_type, timestamp) in events.items()
         ])
-        .on_conflict_do_nothing(constraint="uq_sleep_usage_signals_user_event")
-        .returning(SleepUsageSignal.id)
+        .on_conflict_do_nothing(constraint="uq_sleep_usage_signals_client")
+        .returning(SleepUsageSignal.client_event_id)
     )
-    inserted_ids = session.scalars(stmt).all()
-    session.flush()
+    inserted_keys = set(session.scalars(stmt))
+    duplicates = events.keys() - inserted_keys
+    if duplicates:
+        previous = session.execute(
+            sa.select(SleepUsageSignal.client_event_id, SleepUsageSignal.event_type, SleepUsageSignal.event_timestamp)
+            .where(SleepUsageSignal.user_id == user_id, SleepUsageSignal.device_id == device_id,
+                   SleepUsageSignal.client_event_id.in_(duplicates))
+        )
+        if any(events[key] != (event_type, timestamp) for key, event_type, timestamp in previous):
+            raise APIError(409, "conflict", "The client event ID already identifies a different event")
 
-    inserted = len(inserted_ids)
-    return {
-        "received": received,
-        "inserted": inserted,
-        "duplicates": received - inserted,
-    }
+    return {"received": received, "inserted": len(inserted_keys), "duplicates": received - len(inserted_keys)}
 
 
 def _check_existing_session(session: Session, user_id: UUID, target_date: date):
@@ -214,10 +237,10 @@ def estimate_sleep_session(
     # 6. Load last 14 days of confirmed sleep sessions as history
     history_from = payload.target_date - timedelta(days=14)
     history_rows = session.execute(
-        sa.select(SleepSession.start_time, SleepSession.end_time)
+        sa.select(SleepSession.confirmed_start_at, SleepSession.confirmed_end_at)
         .where(
             SleepSession.user_id == user_id,
-            SleepSession.status == "confirmed",
+            SleepSession.status.in_(("confirmed", "corrected")),
             SleepSession.sleep_date >= history_from,
             SleepSession.sleep_date < payload.target_date,
         )
@@ -251,6 +274,7 @@ def estimate_sleep_session(
         timezone=payload.timezone,
         sleep_date=payload.target_date,
         source="android_usage",
+        detection_version=DETECTOR_VERSION,
         confidence=candidate.confidence_score,
         status="pending_confirmation",
     )

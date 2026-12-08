@@ -9,7 +9,7 @@ from app.core.errors import APIError
 from app.modules.scheduler.algorithms.availability_calculator import expand_availability
 from app.modules.scheduler.algorithms.busy_calculator import calculate_busy_blocks
 from app.modules.scheduler.algorithms.schedule_health import HealthIssue, Subject, check_items
-from app.modules.scheduler.algorithms.time_intervals import Interval, subtract_intervals
+from app.modules.scheduler.algorithms.time_intervals import Interval, merge_intervals, subtract_intervals
 from app.modules.scheduler.models import Event, Task
 from app.modules.scheduler.planning_models import ScheduleItem, UnscheduledTask
 from app.modules.scheduler.services.planning_service import _load_inputs, current_version
@@ -41,7 +41,7 @@ def validate_proposal(session: Session, items) -> dict:
             issues.append(HealthIssue("ERROR", "FIXED_TASK_MOVED", "A fixed task must keep its original time",
                                       index, task.task_id, task.title))
     availability = ([slot for slot in expand_availability(inputs.windows, start, end)] if inputs.windows else None)
-    issues += check_items(primary, _commitments(inputs, start, end), availability)
+    issues += check_items(primary, _commitments(inputs, start, end), availability, hard_availability=True)
     return {"is_valid": not any(i.severity == "ERROR" for i in issues),
             "issues": [{"severity": i.severity, "code": i.code, "message": i.message,
                         "item_index": i.ref, "task_id": i.source_id} for i in issues]}
@@ -78,7 +78,8 @@ def read_conflicts(session: Session) -> dict:
         elif row.kind in ("TASK", "EVENT"):
             stored_fixed.append((row, title))
     availability = expand_availability(inputs.windows, version.window_start_at, version.window_end_at) if inputs.windows else None
-    issues = check_items(primary, _commitments(inputs, version.window_start_at, version.window_end_at), availability)
+    issues = check_items(primary, _commitments(inputs, version.window_start_at, version.window_end_at),
+                         availability, hard_availability=True)
 
     now_signatures = {(b.kind, b.source_id, b.occurrence_date, b.interval.start, b.interval.end) for b in busy}
     stored_signatures = {(row.kind, row.task_id or row.event_id, row.event_occurrence_date, row.start_at, row.end_at)
@@ -121,6 +122,6 @@ def read_statistics(session: Session) -> dict:
             "scheduled_tasks": len(placed_ids), "unscheduled_tasks": len(omitted_ids),
             "total_scheduled_minutes": sum(minutes(r) for r in flexible),
             "committed_minutes": sum(minutes(r) for r in committed),
-            "available_minutes": sum(s.minutes for s in availability), "unused_minutes": sum(s.minutes for s in free),
+            "available_minutes": sum(s.minutes for s in merge_intervals(availability)), "unused_minutes": sum(s.minutes for s in free),
             "locked_items": sum(1 for row, *_ in rows if row.is_locked and row.kind == "TASK" and row in flexible),
             "completion_ratio": round(len(placed_ids) / total, 4) if total else 1.0}

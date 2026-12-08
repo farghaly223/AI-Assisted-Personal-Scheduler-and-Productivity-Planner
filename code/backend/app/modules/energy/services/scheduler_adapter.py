@@ -14,13 +14,14 @@ Workload mapping:
 - Titles, locations, and personal text are never read into energy objects.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
+from app.core.timezones import resolve_unambiguous_local_time
 from app.modules.energy.algorithms.energy.config import DEFAULT_ENERGY_CONFIG
 from app.modules.energy.algorithms.energy.workload_calculator import TaskLoad
 from app.modules.scheduler.models import Event, Task
@@ -147,8 +148,8 @@ def load_event_intervals(
 
     - ONCE events: overlapping [day_start, day_end).
     - WEEKLY events: SQL prefilter by recurrence_first_date and recurrence_until_date,
-      then expand in Python in the event's recurrence_timezone using fold=0 for DST
-      transitions (nonexistent times shift forward, ambiguous times pick first occurrence).
+      then expand using the event's IANA timezone. Skip ambiguous or nonexistent
+      endpoints, as Scheduler does for weekly placements.
     - Rows read capped at limit + 1 per category; if exceeded, truncated is set to True.
     """
     if target_date is None:
@@ -245,13 +246,14 @@ def load_event_intervals(
                         current_d + timedelta(days=end_day_offset), end_time
                     )
 
-                    # Deterministic DST rule: fold=0
-                    # Nonexistent local times shift forward, ambiguous local times use the first occurrence
-                    start_utc = start_naive.replace(tzinfo=ev_tz, fold=0).astimezone(timezone.utc)
-                    end_utc = end_naive.replace(tzinfo=ev_tz, fold=0).astimezone(timezone.utc)
-
-                    if end_utc > start_utc and start_utc < day_end and end_utc > day_start:
-                        intervals.append((start_utc, end_utc))
+                    try:
+                        start_utc = resolve_unambiguous_local_time(start_naive, zone_name)
+                        end_utc = resolve_unambiguous_local_time(end_naive, zone_name)
+                    except ValueError:
+                        pass  # This weekly occurrence has no unambiguous interval.
+                    else:
+                        if end_utc > start_utc and start_utc < day_end and end_utc > day_start:
+                            intervals.append((start_utc, end_utc))
 
             current_d += timedelta(days=1)
 

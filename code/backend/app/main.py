@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.security import SupabaseJWTVerifier
 from app.core.config import Settings
 from app.core.database import Database, create_database_engine
+from app.core.models import APPLICATION_TABLES
 from app.core.registry import module_routers
 from app.core.dependencies import get_database
 from app.core.errors import ERROR_RESPONSES, install_error_handlers
@@ -73,7 +74,7 @@ def create_app(*, settings: Settings | None = None, database: Database | None = 
     @application.get("/api/v1/health/ready", tags=["Health"], summary="Runtime database readiness",
                      responses=ERROR_RESPONSES)
     def readiness(request: Request) -> dict[str, str]:
-        get_database(request).check_connection()
+        get_database(request).check_connection(required_tables=None if extra_routers else APPLICATION_TABLES)
         return {"status": "ready"}
 
     application.include_router(user_router, prefix="/api/v1")
